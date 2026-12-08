@@ -5,7 +5,7 @@
 #include <stdlib.h>
 #include <unistd.h>
 
-/* Chromium closes on CDP EOF. Give the independently shipped proxy the same lifetime. */
+/* Terminate only the registered browser or proxy process when its manager exits. */
 static int same_process(pid_t pid, uint64_t start) {
     struct rusage_info_v0 info;
     return proc_pid_rusage(pid, RUSAGE_INFO_V0, (rusage_info_t *)&info) == 0

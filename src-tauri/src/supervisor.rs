@@ -5,7 +5,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs, mem,
     path::Path,
-    process::Command,
+    process::{Child, Command, Stdio},
     sync::mpsc::Sender,
     thread,
     time::{Duration, Instant},
@@ -16,6 +16,19 @@ pub fn usage(pid: i32) -> Option<libc::rusage_info_v0> {
     let result =
         unsafe { libc::proc_pid_rusage(pid, 0, (&mut u as *mut libc::rusage_info_v0).cast()) };
     (result == 0).then_some(u)
+}
+pub fn guard(exe: &Path, pid: u32) -> Result<Child> {
+    let start = usage(pid as i32)
+        .context("无法校验子进程身份")?
+        .ri_proc_start_abstime;
+    Command::new(exe)
+        .arg(pid.to_string())
+        .arg(start.to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("无法启动进程守护")
 }
 pub fn register(dir: &Path, pid: u32, marker: &str, wake: Sender<()>) -> Result<()> {
     fs::create_dir_all(dir)?;

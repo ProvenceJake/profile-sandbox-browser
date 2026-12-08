@@ -108,20 +108,10 @@ impl Core {
             idle: Instant::now(),
         };
         let pid = core.child.id();
-        let start = crate::supervisor::usage(pid as i32)
-            .context("无法校验 Mihomo 的进程身份")?
-            .ri_proc_start_abstime;
-        let sidecar = exe.with_file_name("profile-harbor-guard");
-        core.guard = Some(
-            Command::new(sidecar)
-                .arg(pid.to_string())
-                .arg(start.to_string())
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .context("代理进程守护启动失败")?,
-        );
+        core.guard = Some(crate::supervisor::guard(
+            &exe.with_file_name("profile-harbor-guard"),
+            pid,
+        )?);
         let deadline = Instant::now() + Duration::from_secs(8);
         while Instant::now() < deadline && core.child.try_wait()?.is_none() {
             if core.api("GET", "/version", None).is_ok()

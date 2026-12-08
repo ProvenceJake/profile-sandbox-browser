@@ -40,7 +40,7 @@ pub fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-#[derive(Clone, Deserialize, Serialize, Debug)]
+#[derive(Clone, Deserialize, Serialize, Debug, PartialEq)]
 pub struct Environment {
     pub zone: String,
     pub locale: String,
@@ -97,6 +97,8 @@ pub struct Profile {
     pub ip: String,
     #[serde(default)]
     pub country: String,
+    #[serde(default, rename = "expectedIp")]
+    pub expected_ip: Option<std::net::IpAddr>,
     #[serde(default)]
     pub version: String,
     #[serde(default)]

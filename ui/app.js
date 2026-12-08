@@ -195,7 +195,7 @@ function profileCards() {
       <div class="profile-controls">
         <div class="profile-health">
           <span class="pill ${e(p.state)}">${e(states[p.state])}</span>
-          ${p.metrics ? '<small class="profile-metrics">' + e(Math.round(p.metrics.memory)) + ' MB · CPU ' + e(p.metrics.cpu.toFixed(1)) + '% · ' + e(p.metrics.tabs) + ' 个标签页</small>' : ""}
+          ${p.metrics ? '<small class="profile-metrics">' + e(Math.round(p.metrics.memory)) + ' MB · CPU ' + e(p.metrics.cpu.toFixed(1)) + '%' + (p.metrics.tabs == null ? '' : ' · ' + e(p.metrics.tabs) + ' 个标签页') + '</small>' : ""}
         </div>
         ${active ? button("stop", "停止", p.id, "stop-profile") : button("start", "启动", p.id, "launch")}
       </div>
@@ -306,7 +306,7 @@ function historyPage() {
               state.profiles.find((p) => p.id === r.profile)?.name || "已移除",
               Math.round(r.memory_mb) + " MB",
               r.cpu.toFixed(1) + "%",
-              r.tabs,
+              r.tabs ?? "—",
             ]
               .map((c) => "<td>" + e(c) + "</td>")
               .join("") +
@@ -372,10 +372,10 @@ function trashPanel() {
 }
 function runtimePage() {
   return (
-    '<div class="panel"><h3>浏览器与地理位置库</h3><p class="muted">可以复用本机 Chrome，也可以安装此版本固定的 Google Chrome 稳定版。</p><div class="row"><span>Chrome<br><small>' +
-    e(state.chrome ? state.chromePath : "尚未安装") +
+    '<div class="panel"><h3>浏览器与地理位置库</h3><p class="muted">可以复用本机 Firefox，也可以安装此版本固定的 Firefox 稳定版。</p><div class="row"><span>Firefox<br><small>' +
+    e(state.firefox ? state.firefoxPath : "尚未安装") +
     "</small></span>" +
-    button("chrome", "安装并使用固定版本") + (state.managed ? button("systemChrome","优先使用系统 Chrome") : "") +
+    button("firefox", "安装并使用固定版本") + (state.managed ? button("systemFirefox","优先使用系统 Firefox") : "") +
     '</div><div class="row"><span>离线城市库<br><small>IP Geolocation by DB-IP.com · CC BY 4.0 · ' +
     (state.geo ? "已安装" : "待下载") +
     "</small></span>" +
@@ -499,6 +499,7 @@ function editProfile(p) {
   modal(
     p ? "编辑配置文件" : "新建配置文件",
     input("name", "名称", p?.name, "text", 'required maxlength="100"') +
+      input("expectedIp", "固定出口 IP（选填）", p?.expectedIp || "") +
       '<label>绑定节点<select name="node">' +
       nodeOptions(p?.node) +
       '</select></label><label>地区环境<select name="mode" id="mode"><option value="auto">根据出口自动推导</option><option value="manual">手动设置</option></select></label><fieldset id="manual" aria-label="手动地区设置"><div class="pair">' +
@@ -521,6 +522,7 @@ function editProfile(p) {
         id: p?.id || "",
         name: d.name,
         node: d.node,
+        expectedIp: d.expectedIp.trim(),
         auto: d.mode === "auto",
         env: {
           zone: selected.zone,
@@ -788,7 +790,7 @@ document.addEventListener("click", async (ev) => {
       stop: "正在停止浏览器",
       clone: "正在复制配置",
       geo: "正在下载并校验城市库",
-      chrome: "正在安装并验证 Chrome",
+      firefox: "正在安装并验证 Firefox",
       refresh: "正在刷新订阅并复查受影响会话",
     }[a] || "正在处理",
   );

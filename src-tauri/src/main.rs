@@ -38,8 +38,8 @@ async fn operate(
     tauri::async_runtime::spawn_blocking(move || {
         // Keep supervision and stopping other sessions responsive during large downloads.
         let result = (|| -> anyhow::Result<Value> {
-            if matches!(op.as_str(), "start" | "switch" | "geo" | "chrome") {
-                let (root, auto, missing_chrome) = {
+            if matches!(op.as_str(), "start" | "switch" | "geo" | "firefox") {
+                let (root, auto, missing_firefox) = {
                     let m = state.lock().map_err(|_| anyhow::anyhow!("管理器不可用"))?;
                     let auto = if matches!(op.as_str(), "start" | "switch") {
                         let p = m.store.profile(manager::field(&payload, "id")?)?;
@@ -50,7 +50,7 @@ async fn operate(
                     (
                         m.store.root.clone(),
                         auto,
-                        !runtime::chrome(&m.store).is_file(),
+                        !runtime::firefox(&m.store).is_file(),
                     )
                 };
                 let downloads = app.state::<Downloads>();
@@ -62,18 +62,18 @@ async fn operate(
                     let _ = app.emit("harbor-phase", "正在下载并校验离线城市库");
                     runtime::install_geo(&root)?;
                 }
-                if op == "chrome" || (op != "geo" && missing_chrome) {
-                    let _ = app.emit("harbor-phase", "正在安装并验证 Google Chrome");
-                    runtime::install_chrome(&root)?;
+                if op == "firefox" || (op != "geo" && missing_firefox) {
+                    let _ = app.emit("harbor-phase", "正在安装并验证 Firefox");
+                    runtime::install_firefox(&root)?;
                 }
-                if op == "chrome" {
+                if op == "firefox" {
                     state
                         .lock()
                         .map_err(|_| anyhow::anyhow!("管理器不可用"))?
                         .store
-                        .setting_set("browser", "managed")?;
+                        .setting_set("firefox-runtime", "managed")?;
                 }
-                if matches!(op.as_str(), "geo" | "chrome") {
+                if matches!(op.as_str(), "geo" | "firefox") {
                     return Ok(serde_json::json!({"ok":true}));
                 }
             }

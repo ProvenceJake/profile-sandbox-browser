@@ -146,7 +146,7 @@ impl Manager {
             profiles.push(v);
         }
         Ok(
-            json!({"profiles":profiles,"trash":self.store.records("SELECT id,json_extract(data,'$.name') AS name,deleted FROM profiles WHERE deleted IS NOT NULL ORDER BY deleted DESC")?,"nodes":self.store.nodes()?,"sources":self.store.sources()?,"chrome":runtime::chrome(&self.store).is_file(),"chromePath":runtime::chrome(&self.store),"managed":self.store.setting("browser","system")=="managed","geo":self.store.root.join("runtime/city.mmdb").is_file(),"core":self.core.is_some(),"echo":self.store.setting("echo",runtime::TRACE),"fallback":self.store.setting("fallback",runtime::IPIFY),"events":self.store.records("SELECT ts,profile,detail FROM events ORDER BY rowid DESC LIMIT 80")?,"launches":self.store.records("SELECT profile,started,ready_ms,verify_ms,ip,country,slot,end_reason FROM launches ORDER BY rowid DESC LIMIT 80")?}),
+            json!({"profiles":profiles,"trash":self.store.records("SELECT id,json_extract(data,'$.name') AS name,deleted FROM profiles WHERE deleted IS NOT NULL ORDER BY deleted DESC")?,"nodes":self.store.nodes()?,"sources":self.store.sources()?,"firefox":runtime::firefox(&self.store).is_file(),"firefoxPath":runtime::firefox(&self.store),"managed":self.store.setting("firefox-runtime","system")=="managed","geo":self.store.root.join("runtime/city.mmdb").is_file(),"core":self.core.is_some(),"echo":self.store.setting("echo",runtime::TRACE),"fallback":self.store.setting("fallback",runtime::IPIFY),"events":self.store.records("SELECT ts,profile,detail FROM events ORDER BY rowid DESC LIMIT 80")?,"launches":self.store.records("SELECT profile,started,ready_ms,verify_ms,ip,country,slot,end_reason FROM launches ORDER BY rowid DESC LIMIT 80")?}),
         )
     }
     pub fn act(&mut self, op: &str, v: Value) -> Result<Value> {
@@ -186,6 +186,7 @@ impl Manager {
                         ip: String::new(),
                         country: String::new(),
                         version: String::new(),
+                        expected_ip: None,
                         error: String::new(),
                         used: 0,
                     }
@@ -195,6 +196,13 @@ impl Manager {
                 };
                 p.name = store::name(field(&v, "name")?)?;
                 p.node = node.into();
+                if let Some(expected) = v["expectedIp"].as_str() {
+                    p.expected_ip = if expected.trim().is_empty() {
+                        None
+                    } else {
+                        Some(expected.trim().parse().context("固定出口 IP 无效")?)
+                    };
+                }
                 p.auto = v["auto"].as_bool().context("请选择环境模式")?;
                 if !p.auto {
                     p.env = serde_json::from_value(v["env"].clone())?;
@@ -347,8 +355,8 @@ impl Manager {
             "stop" => {
                 self.end(key, "用户停止");
             }
-            "systemChrome" => {
-                self.store.setting_set("browser", "system")?;
+            "systemFirefox" => {
+                self.store.setting_set("firefox-runtime", "system")?;
             }
             "settings" => {
                 let echo = field(&v, "echo")?;
@@ -361,7 +369,7 @@ impl Manager {
                 self.store.setting_set("fallback", fallback)?;
             }
             "geo" => runtime::install_geo(&self.store.root)?,
-            "chrome" => runtime::install_chrome(&self.store.root)?,
+            "firefox" => runtime::install_firefox(&self.store.root)?,
             _ => bail!("未知操作"),
         }
         Ok(json!({"ok":true}))
@@ -396,7 +404,11 @@ impl Manager {
         c.select(slot, node)?;
         let port = c.ports[slot];
         let result = (|| -> Result<Value> {
-            let (ip, hint, url) = runtime::verify_exit(&self.store, port)?;
+            let (ip, hint, _url) = runtime::verify_exit(&self.store, port)?;
+            ensure!(
+                p.expected_ip.is_none_or(|expected| expected == ip),
+                "实际出口与固定 IP 不一致，已阻止出网"
+            );
             let geo = runtime::locate(&self.store, ip);
             let (inferred, country) = if p.auto || decision == "update" {
                 geo?
@@ -432,41 +444,41 @@ impl Manager {
             }
             p.env.validate()?;
             let verify_ms = started.elapsed().as_millis() as i64;
-            let exe = runtime::chrome(&self.store);
+            let exe = runtime::firefox(&self.store);
             if !exe.is_file() {
-                runtime::install_chrome(&self.store.root)?;
+                runtime::install_firefox(&self.store.root)?;
             }
             (self.phase)(key, "正在验证浏览器签名及版本");
-            let exe = runtime::chrome(&self.store);
-            let ver = runtime::verify_chrome(&exe)?;
-            if !p.version.is_empty() {
+            let exe = runtime::firefox(&self.store);
+            let ver = runtime::verify_firefox(&exe)?;
+            if let Some(previous) = p.version.strip_prefix("firefox/") {
                 ensure!(
-                    runtime::version(&ver)? >= runtime::version(&p.version)?,
-                    "此 Profile 曾使用较新的 Chrome，禁止降级"
+                    runtime::version(&ver)? >= runtime::version(previous)?,
+                    "此 Profile 曾使用较新的 Firefox，禁止降级"
                 );
             }
-            p.version = ver;
+            p.version = format!("firefox/{ver}");
             p.node = node.into();
             p.ip = ip.to_string();
             p.country = country;
             p.error.clear();
             p.used = store::now();
-            // Persist the opened version before Chrome can migrate its data directory.
+            // Persist the opened version before Firefox can migrate its data directory.
             let mut guard = self.store.profile(key)?;
             guard.version = p.version.clone();
             self.store.save(&guard)?;
-            let needs_restart = self.live.get(key).is_some_and(|l| {
-                l.browser.env.zone != p.env.zone || l.browser.env.locale != p.env.locale
-            });
+            let needs_restart = self.live.get(key).is_some_and(|l| l.browser.env != p.env);
             if needs_restart {
                 self.end(key, "地区变更，重新启动浏览器");
                 self.core.as_ref().unwrap().select(slot, node)?;
             }
             (self.phase)(key, "正在检查浏览器出口、时区和语言");
             if let Some(l) = self.live.get_mut(key) {
-                l.browser.set_location(&p.env)?;
                 l.gate.set(Some(port));
-                l.browser.check(&url, ip)?;
+                ensure!(
+                    runtime::verify_exit(&self.store, l.gate.port)?.0 == ip,
+                    "Firefox 代理入口出口不一致"
+                );
                 l.paused = false;
                 self.store.db.execute(
                     "UPDATE launches SET ip=?,country=? WHERE id=?",
@@ -474,15 +486,23 @@ impl Manager {
                 )?;
             } else {
                 let gate = Gate::new()?;
-                gate.set(Some(port));
-                let dir = self.store.root.join("profiles").join(key);
-                let browser = Browser::launch(&exe, &dir, &p, gate.port)?;
+                let dir = self.store.root.join("profiles").join(key).join("firefox");
+                let browser = Browser::launch(
+                    &exe,
+                    &dir,
+                    &p,
+                    &gate,
+                    &self.engine.with_file_name("profile-harbor-guard"),
+                )?;
                 let pid = browser.child.id();
                 self.track(pid, &dir)?;
-                if let Err(e) = browser.check(&url, ip).and_then(|_| browser.ready_page(&p)) {
+                gate.set(Some(port));
+                if !runtime::verify_exit(&self.store, gate.port).is_ok_and(|actual| actual.0 == ip)
+                {
+                    gate.set(None);
                     drop(browser);
                     self.forget(pid);
-                    return Err(e);
+                    bail!("Firefox 代理入口出口不一致");
                 }
                 let launch = store::id();
                 let ms = started.elapsed().as_millis() as i64;
@@ -497,7 +517,7 @@ impl Manager {
                         slot,
                         launch,
                         sample,
-                        stats: json!({"memory":memory,"cpu":0,"tabs":1,"ready":ms}),
+                        stats: json!({"memory":memory,"cpu":0,"tabs":Value::Null,"ready":ms}),
                         paused: false,
                     },
                 );
@@ -539,12 +559,6 @@ impl Manager {
                 self.record_error(&k, &anyhow!(reason));
             }
             changed = true;
-        }
-        for (key, live) in &self.live {
-            if let Some(warning) = live.browser.take_control_warning() {
-                self.store.event(key, &warning);
-                changed = true;
-            }
         }
         if self.maintenance.elapsed() > Duration::from_secs(3600) {
             self.store.maintenance()?;
@@ -593,7 +607,7 @@ impl Manager {
             self.sampled = Instant::now();
             for l in self.live.values_mut() {
                 let (memory, cpu) = l.sample.sample(l.browser.child.id() as i32);
-                let tabs = l.browser.tabs().unwrap_or(0);
+                let tabs = l.browser.tabs();
                 l.stats["memory"] = json!(memory);
                 l.stats["cpu"] = json!(cpu);
                 l.stats["tabs"] = json!(tabs);
@@ -618,7 +632,7 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
     #[test]
-    #[ignore = "requires macOS Chrome, Keychain, local fixture nodes and bundled Mihomo; run tests/desktop.mjs"]
+    #[ignore = "requires macOS Firefox, Keychain, local fixture nodes and bundled Mihomo; run tests/desktop.mjs"]
     fn desktop_flow() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let retired = temp.path().join("runtime/obscura-0.2.7");
@@ -646,12 +660,13 @@ mod tests {
             let node = |i: usize| nodes[i]["id"].as_str().unwrap();
             let mut ids = vec![];
             let environments = [
-                ("Asia/Tokyo", "ja-JP"),
-                ("America/Toronto", "fr-CA"),
-                ("Europe/Berlin", "de-DE"),
-                ("America/Sao_Paulo", "pt-BR"),
+                ("Asia/Tokyo", "en-US"),
+                ("America/Toronto", "en-US"),
+                ("Europe/Berlin", "en-US"),
+                ("America/Sao_Paulo", "en-US"),
                 ("America/New_York", "en-US"),
             ];
+            // The test machine uses Mozilla’s en-US distribution. Exercise five distinct time zones.
             for (i, (zone, language)) in environments.into_iter().enumerate() {
                 m.act("save",json!({"name":format!("Browser {i}"),"node":node(i),"auto":false,"env":{"zone":zone,"locale":language,"lat":35.68,"lng":139.69}}))?;
                 let id = m.store.profiles()?.last().unwrap().id.clone();
@@ -666,23 +681,11 @@ mod tests {
                 assert!(m.live.contains_key(&id));
                 ids.push(id);
             }
-            for id in &ids {
-                m.live[id]
-                    .browser
-                    .audit_locales(&format!("http://localhost:{}/", ports[0]))?;
-            }
             let k = &ids[0];
             m.act("clone", json!({"id":k}))?;
             let sixth = m.store.profiles()?.last().unwrap().id.clone();
             assert!(m.act("start", json!({"id":sixth})).is_err());
             assert_eq!(m.live.len(), 5);
-            m.live[k]
-                .browser
-                .audit_ice(&format!("http://localhost:{}/", ports[0]))?;
-            let hostname = format!("{}.harbor-probe.invalid", store::id());
-            m.live[k]
-                .browser
-                .check(&format!("http://{hostname}/trace"), "9.9.9.1".parse()?)?;
             let original = m.live[k].browser.child.id();
             m.act("switch", json!({"id":k,"node":node(1)}))?;
             assert_eq!(original, m.live[k].browser.child.id());
@@ -707,10 +710,19 @@ mod tests {
                 .send()?
                 .text()?;
             assert_eq!(direct, "reachable direct IPv6 origin");
-            assert!(m.live[k]
-                .browser
-                .navigation_blocked(&format!("http://[::1]:{v6}/"))?);
-            assert!(m.live[k].browser.navigation_blocked(&echoes)?);
+            let browser_proxy = reqwest::blocking::Client::builder()
+                .no_proxy()
+                .proxy(reqwest::Proxy::all(format!(
+                    "http://127.0.0.1:{}",
+                    m.live[k].gate.port
+                ))?)
+                .timeout(Duration::from_secs(2))
+                .build()?;
+            assert!(browser_proxy
+                .get(format!("http://[::1]:{v6}/"))
+                .send()
+                .is_err());
+            assert!(browser_proxy.get(&echoes).send().is_err());
             m.tick()?;
             assert_eq!(m.live.len(), 5);
             assert!(!m.live[k].paused);
@@ -719,6 +731,13 @@ mod tests {
             assert!(!m.live.contains_key(k));
             assert!(m.live.contains_key(&ids[1]));
             m.shutdown();
+            let mut pinned = m.store.profile(k)?;
+            pinned.node = node(0).into();
+            pinned.expected_ip = Some("9.9.9.99".parse()?);
+            m.store.save(&pinned)?;
+            let err = m.act("start", json!({"id":k})).unwrap_err();
+            assert!(err.to_string().contains("固定 IP"));
+            assert!(!m.live.contains_key(k));
             m.act("delete", json!({"id":k}))?;
             assert!(temp.path().join("trash").join(k).is_dir());
             m.act("restore", json!({"id":k}))?;

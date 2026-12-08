@@ -1,6 +1,6 @@
 [package]
 name = "profile-harbor"
-version = "0.11.2"
+version = "0.12.0"
 edition = "2021"
 build = "build.rs"
 
@@ -8,6 +8,7 @@ build = "build.rs"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+lz4_flex = {version="0.13",default-features=false,features=["std","safe-decode"]}
 tauri = { version = "2", features = ["tray-icon", "custom-protocol"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

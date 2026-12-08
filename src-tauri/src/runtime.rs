@@ -14,21 +14,28 @@ use std::{
 
 pub const TRACE: &str = "https://www.cloudflare.com/cdn-cgi/trace";
 pub const IPIFY: &str = "https://api64.ipify.org";
-pub const CHROME_VERSION: &str = "158.0.8127.36";
-const SYSTEM_CHROME: &str = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
-const CHROME_REL: &str = "Google Chrome.app/Contents/MacOS/Google Chrome";
-pub fn chrome(store: &Store) -> PathBuf {
+pub const FIREFOX_VERSION: &str = "161.0.1";
+const SYSTEM_FIREFOX: &str = "/Applications/Firefox.app/Contents/MacOS/firefox";
+const FIREFOX_REL: &str = "Firefox.app/Contents/MacOS/firefox";
+pub fn firefox(store: &Store) -> PathBuf {
     let installed = store
         .root
         .join("runtime")
-        .join(CHROME_VERSION)
-        .join(CHROME_REL);
+        .join(FIREFOX_VERSION)
+        .join(FIREFOX_REL);
+    let user = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .map(|root| root.join("Applications").join(FIREFOX_REL));
+    let system = [Some(PathBuf::from(SYSTEM_FIREFOX)), user]
+        .into_iter()
+        .flatten()
+        .find(|p| p.is_file());
     if installed.is_file()
-        && (!Path::new(SYSTEM_CHROME).is_file() || store.setting("browser", "system") == "managed")
+        && (system.is_none() || store.setting("firefox-runtime", "system") == "managed")
     {
         installed
     } else {
-        SYSTEM_CHROME.into()
+        system.unwrap_or_else(|| SYSTEM_FIREFOX.into())
     }
 }
 pub fn engine() -> Result<PathBuf> {
@@ -83,15 +90,19 @@ pub fn install_geo(root: &Path) -> Result<()> {
     target.persist(dir.join("city.mmdb"))?;
     Ok(())
 }
-pub fn install_chrome(root: &Path) -> Result<()> {
+pub fn install_firefox(root: &Path) -> Result<()> {
     let dir = root.join("runtime");
-    let dest = dir.join(CHROME_VERSION);
-    if dest.join(CHROME_REL).is_file() {
-        verify_chrome(&dest.join(CHROME_REL))?;
+    let dest = dir.join(FIREFOX_VERSION);
+    if dest.join(FIREFOX_REL).is_file() {
+        verify_firefox(&dest.join(FIREFOX_REL))?;
         return Ok(());
     }
-    let archive=fetch("https://dl.google.com/release2/chrome/babdejpqcsbnf7kpjv4mwnk4gu_158.0.8127.36/GoogleChrome-158.0.8127.36.dmg",
-        "6532fcf302bd6a76d83ed2f6c91f46abab142800e6f1073a093f575a0418d47f",&dir,450_000_000)?;
+    let archive = fetch(
+        "https://archive.mozilla.org/pub/firefox/releases/161.0.1/mac/en-US/Firefox%20161.0.1.dmg",
+        "ca0d765e5c4bbf95015aafedafcbfb3a5dfd610cbf3287d84f84e82812e48956",
+        &dir,
+        450_000_000,
+    )?;
     install_image(archive.path(), &dir, &dest)
 }
 fn install_image(archive: &Path, dir: &Path, dest: &Path) -> Result<()> {
@@ -105,12 +116,12 @@ fn install_image(archive: &Path, dir: &Path, dest: &Path) -> Result<()> {
             .output()?
             .status
             .success(),
-        "无法挂载 Chrome 安装映像"
+        "无法挂载 Firefox 安装映像"
     );
     let copied = Command::new("/usr/bin/ditto")
         .args(["--norsrc", "--noextattr"])
-        .arg(mount.path().join("Google Chrome.app"))
-        .arg(stage.path().join("Google Chrome.app"))
+        .arg(mount.path().join("Firefox.app"))
+        .arg(stage.path().join("Firefox.app"))
         .output();
     let detached = Command::new("/usr/bin/hdiutil")
         .arg("detach")
@@ -126,40 +137,39 @@ fn install_image(archive: &Path, dir: &Path, dest: &Path) -> Result<()> {
             .then_some(())
             .context("只读安装映像未能卸载")?;
     }
-    ensure!(copied?.status.success(), "复制 Chrome 失败");
+    ensure!(copied?.status.success(), "复制 Firefox 失败");
     ensure!(
-        verify_chrome(&stage.path().join(CHROME_REL))? == CHROME_VERSION,
+        verify_firefox(&stage.path().join(FIREFOX_REL))? == FIREFOX_VERSION,
         "浏览器版本与签名清单不一致"
     );
     fs::rename(stage.path(), dest)?;
     Ok(())
 }
-pub fn verify_chrome(binary: &Path) -> Result<String> {
+pub fn verify_firefox(binary: &Path) -> Result<String> {
     let app = binary
         .ancestors()
         .find(|p| p.extension().is_some_and(|e| e == "app"))
-        .context("Chrome 应用包缺失")?;
+        .context("Firefox 应用包缺失")?;
     ensure!(
         Command::new("/usr/bin/codesign")
             .args([
                 "--verify",
                 "--strict",
                 "-R",
-                "=anchor apple generic and certificate leaf[subject.OU] = EQHXZ8M8AV"
+                "=anchor apple generic and certificate leaf[subject.OU] = \"43AQ936H96\" and identifier \"org.mozilla.firefox\""
             ])
             .arg(app)
             .output()?
             .status
             .success(),
-        "Chrome 签名验证失败"
+        "Firefox 签名验证失败"
     );
-    let output = Command::new(binary).arg("--version").output()?;
-    ensure!(output.status.success(), "读取 Chrome 版本失败");
-    Ok(String::from_utf8(output.stdout)?
-        .split_whitespace()
-        .last()
-        .context("缺少版本号")?
-        .to_owned())
+    let output = Command::new("/usr/bin/plutil")
+        .args(["-extract", "CFBundleShortVersionString", "raw", "-o", "-"])
+        .arg(app.join("Contents/Info.plist"))
+        .output()?;
+    ensure!(output.status.success(), "读取 Firefox 版本失败");
+    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
 }
 pub fn version(v: &str) -> Result<Vec<u32>> {
     v.split('.').map(|s| Ok(s.parse()?)).collect()
@@ -265,13 +275,13 @@ pub fn locate(store: &Store, ip: IpAddr) -> Result<(Environment, String)> {
 mod tests {
     use super::*;
     #[test]
-    #[ignore = "requires the pinned Google Chrome DMG"]
+    #[ignore = "requires the pinned Firefox DMG"]
     fn signed_install_image() -> Result<()> {
         let image = std::env::var("HARBOR_TEST_DMG")?;
         let stage = tempfile::tempdir()?;
-        let target = stage.path().join(CHROME_VERSION);
+        let target = stage.path().join(FIREFOX_VERSION);
         install_image(Path::new(&image), stage.path(), &target)?;
-        assert_eq!(verify_chrome(&target.join(CHROME_REL))?, CHROME_VERSION);
+        assert_eq!(verify_firefox(&target.join(FIREFOX_REL))?, FIREFOX_VERSION);
         Ok(())
     }
 }

@@ -1,767 +1,374 @@
 use crate::{
-    runtime,
+    proxy::Gate,
     store::{atomic, Environment, Profile},
+    supervisor,
 };
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{
-    collections::{HashMap, HashSet},
     fs,
-    io::{BufRead, BufReader, Write},
-    net::IpAddr,
-    os::{
-        fd::AsRawFd,
-        unix::{net::UnixStream, process::CommandExt},
-    },
-    path::Path,
+    io::{BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
+    os::fd::AsRawFd,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        mpsc::{self, Sender},
-        Arc, Mutex,
-    },
     thread,
     time::{Duration, Instant},
 };
 
-type Pending = Arc<Mutex<HashMap<u64, Sender<Value>>>>;
-type EventRoutes = Arc<Mutex<HashMap<String, Sender<(String, Value)>>>>;
-type Writer = Arc<Mutex<UnixStream>>;
-
-struct ResumeRequest {
-    session: String,
-    sent: Instant,
-    rejected: bool,
-}
-
-#[derive(Default)]
-struct ControlHealth {
-    resumes: HashMap<u64, ResumeRequest>,
-    disconnected: bool,
-    reported_disconnect: bool,
-}
-
-impl ControlHealth {
-    fn reply(&mut self, id: u64, rejected: bool) {
-        if rejected {
-            if let Some(request) = self.resumes.get_mut(&id) {
-                request.rejected = true;
-            }
-        } else {
-            self.resumes.remove(&id);
-        }
-    }
-
-    fn warning(&mut self, now: Instant) -> Option<String> {
-        if self.disconnected {
-            if self.reported_disconnect {
-                return None;
-            }
-            self.reported_disconnect = true;
-            return Some("浏览器控制连接已中断，无法继续确认页面状态。".into());
-        }
-        let mut rejected = 0;
-        let mut timed_out = 0;
-        self.resumes.retain(|_, request| {
-            if request.rejected {
-                rejected += 1;
-            } else if now.duration_since(request.sent) >= Duration::from_secs(10) {
-                timed_out += 1;
-            } else {
-                return true;
-            }
-            false
-        });
-        (rejected + timed_out > 0).then(|| {
-            format!(
-                "浏览器页面恢复：{rejected} 个指令被拒绝，{timed_out} 个超过 10 秒仍未收到确认。"
-            )
-        })
-    }
-}
-
-fn transmit(writer: &Writer, msg: &Value) -> Result<()> {
-    let mut bytes = serde_json::to_vec(msg)?;
-    bytes.push(0);
-    writer.lock().unwrap().write_all(&bytes)?;
-    Ok(())
-}
-fn preferences(dir: &Path, p: &Profile) -> Result<()> {
-    let path = dir.join("Default/Preferences");
-    fs::create_dir_all(path.parent().unwrap())?;
-    let mut prefs: Value = if path.exists() {
-        serde_json::from_slice(&fs::read(&path)?).context("Preferences 损坏，已保留原文件")?
-    } else {
-        json!({})
-    };
-    let base = p.env.locale.split('-').next().unwrap();
-    let langs = if base == p.env.locale {
-        base.to_string()
-    } else {
-        format!("{},{}", p.env.locale, base)
-    };
-    prefs["webrtc"]["ip_handling_policy"] = json!("disable_non_proxied_udp");
-    prefs["webrtc"]["ip_handling_url"] = json!([]);
-    prefs["webrtc"]["local_ips_allowed_urls"] = json!([]);
-    prefs["intl"]["accept_languages"] = json!(langs);
-    prefs["intl"]["selected_languages"] = json!(langs);
-    let seed = uuid::Uuid::parse_str(&p.id)?.as_bytes()[0] as usize;
-    let palette = [
-        0xff336e62u32,
-        0xff596aa5,
-        0xff864e76,
-        0xff92643c,
-        0xff486f92,
-        0xff627546,
-    ];
-    prefs["browser"]["theme"]["user_color2"] = json!(palette[seed % palette.len()] as i32);
-    prefs["browser"]["theme"]["follows_system_colors"] = json!(false);
-    prefs["profile"]["name"] = json!(p.name);
-    prefs["session"]["restore_on_startup"] = json!(5);
-    prefs["credentials_enable_service"] = json!(false);
-    prefs["profile"]["password_manager_enabled"] = json!(false);
-    atomic(&path, &serde_json::to_vec(&prefs)?)
-}
-fn check_lock(dir: &Path) -> Result<()> {
-    let path = dir.join("SingletonLock");
-    if let Ok(link) = fs::read_link(&path) {
-        let text = link.to_string_lossy();
-        let pid = text
-            .rsplit('-')
-            .next()
-            .and_then(|s| s.parse::<i32>().ok())
-            .filter(|p| *p > 0)
-            .context("浏览器目录锁无效")?;
-        if unsafe { libc::kill(pid, 0) } == 0
-            || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
-        {
-            bail!("此 Profile 的浏览器仍在运行");
-        }
-        fs::remove_file(path)?;
-    }
-    Ok(())
-}
 pub struct Browser {
     pub child: Child,
-    initial_target: String,
-    writer: Writer,
-    pending: Pending,
-    health: Arc<Mutex<ControlHealth>>,
-    seq: Arc<AtomicU64>,
-    rules: Arc<Mutex<Environment>>,
-    sessions: Arc<Mutex<HashSet<String>>>,
-    events: EventRoutes,
+    guard: Option<Child>,
+    profile: PathBuf,
     pub env: Environment,
 }
+
+fn preferences(dir: &Path, p: &Profile, port: u16) -> Result<()> {
+    fs::create_dir_all(dir)?;
+    if let Ok(file) = fs::File::open(dir.join(".parentlock")) {
+        let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+        lock.l_type = libc::F_WRLCK;
+        lock.l_whence = libc::SEEK_SET as i16;
+        ensure!(
+            unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &mut lock) } != -1
+                && lock.l_type == libc::F_UNLCK,
+            "此 Firefox 配置正在使用"
+        );
+    }
+    let mut langs = vec![p.env.locale.as_str()];
+    if let Some((base, _)) = p.env.locale.split_once('-') {
+        langs.push(base);
+    }
+    let geo = json!({"location":{"lat":p.env.lat,"lng":p.env.lng},"accuracy":100.0});
+    let settings = json!({
+        "network.proxy.type":1,"network.proxy.http":"127.0.0.1","network.proxy.http_port":port,
+        "network.proxy.ssl":"127.0.0.1","network.proxy.ssl_port":port,
+        "network.proxy.socks":"127.0.0.1","network.proxy.socks_port":port,
+        "network.proxy.socks_version":5,"network.proxy.socks_remote_dns":true,"network.proxy.socks5_remote_dns":true,
+        "network.proxy.no_proxies_on":"","network.proxy.allow_hijacking_localhost":true,
+        "network.proxy.failover_direct":false,"network.proxy.allow_bypass":false,
+        "network.trr.mode":5,"network.dns.disablePrefetch":true,"network.dns.disablePrefetchFromHTTPS":true,
+        "network.prefetch-next":false,"network.predictor.enabled":false,"network.http.http3.enable":false,
+        "network.captive-portal-service.enabled":false,"network.connectivity-service.enabled":false,
+        "media.peerconnection.enabled":false,"browser.startup.homepage":"about:blank",
+        "browser.startup.page":0,"browser.shell.checkDefaultBrowser":false,
+        "intl.accept_languages":langs.join(","),"intl.locale.requested":p.env.locale,
+        "intl.regional_prefs.use_os_locales":false,
+        "geo.provider.use_corelocation":false,"geo.provider.network.url":format!("data:application/json,{geo}"),
+        "browser.cache.disk.smart_size.enabled":false,"browser.cache.disk.capacity":512000
+    });
+    let mut js = String::new();
+    for (key, value) in settings.as_object().unwrap() {
+        js.push_str(&format!(
+            "user_pref({}, {});\n",
+            serde_json::to_string(key)?,
+            value
+        ));
+    }
+    atomic(&dir.join("user.js"), js.as_bytes())
+}
+
+fn spawn(exe: &Path, dir: &Path, env: &Environment, url: &str) -> Result<Child> {
+    let mut command = Command::new(exe);
+    command
+        .env("TZ", &env.zone)
+        .env("MOZ_DISABLE_NONLOCAL_CONNECTIONS", "1")
+        .args(["-no-remote", "-profile"])
+        .arg(dir);
+    #[cfg(test)]
+    command.arg("-headless");
+    command
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("Firefox 启动失败")
+}
+
 impl Browser {
-    pub fn launch(exe: &Path, dir: &Path, p: &Profile, port: u16) -> Result<Self> {
-        check_lock(dir)?;
-        preferences(dir, p)?;
-        let (writer, child_in) = UnixStream::pair()?;
-        let (reader, child_out) = UnixStream::pair()?;
-        writer.set_write_timeout(Some(Duration::from_secs(2)))?;
-        // Keep source descriptors above 4 so dup2 cannot overwrite the other source.
-        let duplicate = |fd: i32| -> Result<std::os::fd::OwnedFd> {
-            use std::os::fd::FromRawFd;
-            let n = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 10) };
-            ensure!(n >= 0, "无法分配 CDP 管道");
-            Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(n) })
-        };
-        let input = duplicate(child_in.as_raw_fd())?;
-        let output = duplicate(child_out.as_raw_fd())?;
-        let (a, b) = (input.as_raw_fd(), output.as_raw_fd());
-        let mut cmd = Command::new(exe);
-        cmd.env("TZ", &p.env.zone)
-            .args([
-                "--remote-debugging-pipe",
-                "--no-first-run",
-                "--no-startup-window",
-                "--no-default-browser-check",
-                "--disable-background-networking",
-                "--disable-component-update",
-                "--disable-sync",
-                "--disable-quic",
-                "--disable-features=Translate,MediaRouter,OptimizationHints,DnsOverHttps",
-                "--proxy-bypass-list=<-loopback>",
-                "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
-                "--disk-cache-size=524288000",
-                "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
-            ])
-            .arg(format!("--user-data-dir={}", dir.display()))
-            .arg(format!("--proxy-server=http://127.0.0.1:{port}"))
-            // Cocoa selects Chrome UI resources from the process argument domain.
-            .arg("-AppleLanguages")
-            .arg(format!("({})", p.env.locale))
-            .arg(format!("--lang={}", p.env.locale))
-            .arg(format!(
-                "--accept-lang={},{}",
-                p.env.locale,
-                p.env.locale.split('-').next().unwrap()
-            ));
-        #[cfg(test)]
-        cmd.arg("--headless=new");
-        cmd.stdout(Stdio::null()).stderr(Stdio::null());
-        unsafe {
-            cmd.pre_exec(move || {
-                if libc::dup2(a, 3) < 0 || libc::dup2(b, 4) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        let child = cmd.spawn().context("Chrome 启动失败")?;
-        let writer = Arc::new(Mutex::new(writer));
-        let pending: Pending = Default::default();
-        let health = Arc::new(Mutex::new(ControlHealth::default()));
-        let seq = Arc::new(AtomicU64::new(1));
-        let rules = Arc::new(Mutex::new(p.env.clone()));
-        let sessions = Arc::new(Mutex::new(HashSet::<String>::new()));
-        let events: EventRoutes = Default::default();
-        let title_script = include_str!("window-title.js")
-            .replace("PROFILE_NAME", &serde_json::to_string(&p.name)?);
+    pub fn launch(
+        exe: &Path,
+        dir: &Path,
+        p: &Profile,
+        gate: &Gate,
+        guard_exe: &Path,
+    ) -> Result<Self> {
+        preferences(dir, p, gate.port)?;
+        // Until Firefox reports its own page and worker settings, its proxy only serves
+        // this one-time local start page. No external traffic can leave through this gate.
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        listener.set_nonblocking(true)?;
+        gate.set(Some(listener.local_addr()?.port()));
+        let url = format!("http://{}.harbor.invalid/", uuid::Uuid::new_v4());
+        let child = spawn(exe, dir, &p.env, &url)?;
         let mut browser = Self {
             child,
-            initial_target: String::new(),
-            sessions: sessions.clone(),
-            events: events.clone(),
-            writer: writer.clone(),
-            pending: pending.clone(),
-            health: health.clone(),
-            seq: seq.clone(),
-            rules: rules.clone(),
+            guard: None,
+            profile: dir.into(),
             env: p.env.clone(),
         };
-        thread::spawn(move || {
-            let mut reader = BufReader::new(reader);
-            let mut buf = Vec::new();
-            loop {
-                buf.clear();
-                if !matches!(reader.read_until(0,&mut buf),Ok(n) if n>1) {
-                    break;
-                }
-                buf.pop();
-                let Ok(msg) = serde_json::from_slice::<Value>(&buf) else {
-                    break;
-                };
-                if let Some(id) = msg["id"].as_u64() {
-                    if let Some(tx) = pending.lock().unwrap().remove(&id) {
-                        let _ = tx.send(msg);
-                    } else {
-                        health.lock().unwrap().reply(id, msg.get("error").is_some());
-                    }
-                    continue;
-                }
-                let method = msg["method"].as_str().unwrap_or_default();
-                if method == "Target.detachedFromTarget" {
-                    if let Some(s) = msg["params"]["sessionId"].as_str() {
-                        sessions.lock().unwrap().remove(s);
-                        health.lock().unwrap().resumes.retain(|_, r| r.session != s);
-                    }
-                }
-                if matches!(
-                    method,
-                    "Page.loadEventFired"
-                        | "Network.requestWillBeSentExtraInfo"
-                        | "Network.requestWillBeSent"
-                ) {
-                    if let Some(s) = msg["sessionId"].as_str() {
-                        if let Some(tx) = events.lock().unwrap().get(s) {
-                            let _ = tx.send((method.into(), msg["params"].clone()));
-                        }
-                    }
-                }
-                if msg["method"] == "Target.attachedToTarget" {
-                    let params = &msg["params"];
-                    let session = &params["sessionId"];
-                    let kind = params["targetInfo"]["type"].as_str().unwrap_or("");
-                    let send = |method: &str, data: Value| {
-                        transmit(
-                            &writer,
-                            &json!({"id":seq.fetch_add(1,Ordering::Relaxed),"method":method,"params":data,"sessionId":session}),
-                        )
-                    };
-                    // The macOS application language and ICU's formatting locale are
-                    // independent. Queue the ICU override before resuming each target.
-                    if matches!(
-                        kind,
-                        "page"
-                            | "iframe"
-                            | "webview"
-                            | "worker"
-                            | "shared_worker"
-                            | "service_worker"
-                    ) {
-                        let locale = rules.lock().unwrap().locale.clone();
-                        if send("Emulation.setLocaleOverride", json!({"locale":locale})).is_err() {
-                            break;
-                        }
-                    }
-                    if matches!(kind, "page" | "iframe" | "webview") {
-                        if let Some(id) = session.as_str() {
-                            sessions.lock().unwrap().insert(id.into());
-                        }
-                        if kind == "page" {
-                            let _ = send(
-                                "Page.addScriptToEvaluateOnNewDocument",
-                                json!({"source":title_script,"worldName":"Profile Harbor title"}),
-                            );
-                        }
-                        let e = rules.lock().unwrap().clone();
-                        let _ = send(
-                            "Emulation.setGeolocationOverride",
-                            json!({"latitude":e.lat,"longitude":e.lng,"accuracy":100}),
-                        );
-                        let _ = send(
-                            "Target.setAutoAttach",
-                            json!({"autoAttach":true,"flatten":true,"waitForDebuggerOnStart":true}),
-                        );
-                    }
-                    let id = seq.fetch_add(1, Ordering::Relaxed);
-                    if params["waitingForDebugger"] == true {
-                        if let Some(s) = session.as_str() {
-                            health.lock().unwrap().resumes.insert(
-                                id,
-                                ResumeRequest {
-                                    session: s.to_owned(),
-                                    sent: Instant::now(),
-                                    rejected: false,
-                                },
-                            );
-                        }
-                    }
-                    if transmit(&writer, &json!({"id":id,"method":"Runtime.runIfWaitingForDebugger","params":{},"sessionId":session})).is_err() {
-                        break;
-                    }
-                }
-            }
-            {
-                let mut state = health.lock().unwrap();
-                state.disconnected = true;
-                state.resumes.clear();
-            }
-            pending.lock().unwrap().clear();
-            events.lock().unwrap().clear();
-        });
-        browser.call("Target.setDiscoverTargets", json!({"discover":true}), None)?;
-        browser.call(
-            "Target.setAutoAttach",
-            json!({"autoAttach":true,"flatten":true,"waitForDebuggerOnStart":true}),
-            None,
-        )?;
-        // Create the initial tab explicitly so Chrome never navigates to the
-        // positional value of -AppleLanguages.
-        browser.initial_target =
-            browser.call("Target.createTarget", json!({"url":"about:blank"}), None)?["targetId"]
-                .as_str()
-                .context("首个浏览器标签页创建失败")?
-                .to_owned();
+        browser.guard = Some(supervisor::guard(guard_exe, browser.child.id())?);
+        browser.await_start(listener, &url, p)?;
         Ok(browser)
     }
-    fn call(&self, method: &str, params: Value, session: Option<&str>) -> Result<Value> {
-        let id = self.seq.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = mpsc::channel();
-        let mut msg = json!({"id":id,"method":method,"params":params});
-        if let Some(s) = session {
-            msg["sessionId"] = json!(s)
-        }
-        self.pending.lock().unwrap().insert(id, tx);
-        if self.health.lock().unwrap().disconnected {
-            self.pending.lock().unwrap().remove(&id);
-            bail!("浏览器控制连接已中断");
-        }
-        let result = transmit(&self.writer, &msg).and_then(|_| {
-            Ok(rx
-                .recv_timeout(Duration::from_secs(
-                    if matches!(method, "Page.navigate" | "Runtime.evaluate") {
-                        12
-                    } else {
-                        4
-                    },
-                ))
-                .context("浏览器控制管道未响应")?)
-        });
-        self.pending.lock().unwrap().remove(&id);
-        let answer = result?;
-        if let Some(error) = answer.get("error") {
-            bail!(
-                "浏览器指令 {method} 未成功（{}）",
-                error["message"].as_str().unwrap_or("未知错误")
-            );
-        }
-        Ok(answer["result"].clone())
-    }
-    pub fn take_control_warning(&self) -> Option<String> {
-        self.health.lock().unwrap().warning(Instant::now())
-    }
-    pub fn tabs(&self) -> Result<usize> {
-        Ok(
-            self.call("Target.getTargets", json!({}), None)?["targetInfos"]
-                .as_array()
-                .context("标签页不可用")?
-                .iter()
-                .filter(|t| t["type"] == "page")
-                .count(),
-        )
-    }
-    pub fn check(&self, url: &str, ip: IpAddr) -> Result<()> {
-        let target = self.call(
-            "Target.createTarget",
-            json!({"url":"about:blank","background":true}),
-            None,
-        )?["targetId"]
-            .as_str()
-            .context("自检标签页创建失败")?
-            .to_owned();
-        let result = (|| -> Result<()> {
-            let session = self.call(
-                "Target.attachToTarget",
-                json!({"targetId":target,"flatten":true}),
-                None,
-            )?["sessionId"]
-                .as_str()
-                .context("自检控制失败")?
-                .to_owned();
-            let (tx, rx) = mpsc::channel();
-            self.events.lock().unwrap().insert(session.clone(), tx);
-            let _route = Route {
-                routes: self.events.clone(),
-                session: session.clone(),
-            };
-            self.call("Network.enable", json!({}), Some(&session))?;
-            self.call(
-                "Network.setCacheDisabled",
-                json!({"cacheDisabled":true}),
-                Some(&session),
-            )?;
-            self.call("Page.enable", json!({}), Some(&session))?;
-            let nav = self.call("Page.navigate", json!({"url":url}), Some(&session))?;
-            ensure!(nav.get("errorText").is_none(), "浏览器无法访问出口回显");
-            let deadline = Instant::now() + Duration::from_secs(8);
-            let mut loaded = false;
-            let mut doc = None;
-            let mut headers = HashMap::new();
-            while !loaded || !doc.as_ref().is_some_and(|id| headers.contains_key(id)) {
-                let (event, data) = rx
-                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                    .context("等待页面加载或请求头超时")?;
-                match event.as_str() {
-                    "Page.loadEventFired" => loaded = true,
-                    "Network.requestWillBeSent" if data["type"] == "Document" => {
-                        doc = data["requestId"].as_str().map(str::to_owned)
-                    }
-                    "Network.requestWillBeSentExtraInfo" => {
-                        if let (Some(id), Some(map)) =
-                            (data["requestId"].as_str(), data["headers"].as_object())
-                        {
-                            if let Some((_, lang)) = map
-                                .iter()
-                                .find(|(k, _)| k.eq_ignore_ascii_case("accept-language"))
-                            {
-                                headers
-                                    .insert(id.to_owned(), lang.as_str().unwrap_or("").to_owned());
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            ensure!(
-                headers[&doc.unwrap()]
-                    .split(',')
-                    .next()
-                    .is_some_and(|v| v.eq_ignore_ascii_case(&self.env.locale)),
-                "浏览器 Accept-Language 与配置不一致"
-            );
-            let body = loop {
-                let res=self.call("Runtime.evaluate",json!({"expression":"document.readyState === 'complete' && document.body?.innerText","returnByValue":true}),Some(&session))?;
-                if let Some(s) = res["result"]["value"].as_str().filter(|s| !s.is_empty()) {
-                    break s.to_owned();
-                }
-                ensure!(Instant::now() < deadline, "浏览器出口自检超时");
-                thread::sleep(Duration::from_millis(80));
-            };
-            ensure!(
-                runtime::extract(&body)?.0 == ip,
-                "浏览器出口与启动前校验不一致"
-            );
-            // An app-owned blank target avoids third-party CSP affecting the worker probe.
-            self.call(
-                "Page.navigate",
-                json!({"url":"about:blank"}),
-                Some(&session),
-            )?;
-            let script = include_str!("environment-check.js");
-            let result = self.call(
-                "Runtime.evaluate",
-                json!({"expression":script,"awaitPromise":true,"returnByValue":true}),
-                Some(&session),
-            )?;
-            let rows = result["result"]["value"]
-                .as_array()
-                .filter(|v| v.len() == 2)
-                .context("页面或 Worker 环境自检失败")?;
-            let canonical=self.call("Runtime.evaluate",json!({"expression":format!("new Intl.DateTimeFormat('en',{{timeZone:{}}}).resolvedOptions().timeZone",serde_json::to_string(&self.env.zone)?),"returnByValue":true}),Some(&session))?["result"]["value"].clone();
-            for row in rows {
-                ensure!(row["zone"] == canonical, "浏览器时区与配置不一致");
-                for field in ["language", "dateLocale", "numberLocale"] {
-                    ensure!(
-                        row[field]
-                            .as_str()
-                            .is_some_and(|v| v.eq_ignore_ascii_case(&self.env.locale)),
-                        "浏览器语言或默认格式与配置不一致（{field}）"
-                    );
-                }
-            }
-            Ok(())
-        })();
-        let _ = self.call("Target.closeTarget", json!({"targetId":target}), None);
-        result
-    }
-    #[cfg(test)]
-    pub fn audit_locales(&self, origin: &str) -> Result<()> {
-        let target = self.call("Target.createTarget", json!({"url":"about:blank"}), None)?;
-        let session = self.call(
-            "Target.attachToTarget",
-            json!({"targetId":target["targetId"],"flatten":true}),
-            None,
-        )?;
-        let id = session["sessionId"].as_str();
-        self.call("Page.navigate", json!({"url":origin}), id)?;
-        let script = r#"(async()=>{if(document.readyState!=="complete"){await new Promise(resolve=>window.addEventListener("load",resolve,{once:true}));}return probe.readFormatContexts();})()"#;
-        let result=self.call("Runtime.evaluate",json!({"expression":script,"awaitPromise":true,"returnByValue":true,"userGesture":true}),id)?;
-        let rows = result["result"]["value"]
-            .as_object()
-            .context("网页上下文自检失败")?;
-        for ctx in [
-            "page",
-            "frame",
-            "crossSiteFrame",
-            "popup",
-            "worker",
-            "shared",
-            "service",
-        ] {
-            let row = rows.get(ctx).context("缺少测试结果")?;
-            ensure!(row["zone"] == self.env.zone, "{ctx} 时区错误");
-            for field in ["language", "dateLocale", "numberLocale"] {
-                ensure!(row[field] == self.env.locale, "{ctx} {field} 不匹配");
-            }
-        }
-        self.call(
-            "Page.navigate",
-            json!({"url":"chrome://settings/languages"}),
-            id,
-        )?;
-        let result = self.call(
-            "Runtime.evaluate",
-            json!({"expression":"(async () => { if (document.readyState !== 'complete') await new Promise(resolve => window.addEventListener('load', resolve, {once:true})); return document.documentElement.lang; })()", "awaitPromise":true, "returnByValue":true}),
-            id,
-        )?;
-        let language = result["result"]["value"]
-            .as_str()
-            .context("无法读取 Chrome 界面语言")?;
-        ensure!(
-            language.split('-').next() == self.env.locale.split('-').next(),
-            "Chrome 设置页语言错误（{language}）"
-        );
-        self.call(
-            "Target.closeTarget",
-            json!({"targetId":target["targetId"]}),
-            None,
-        )?;
-        Ok(())
-    }
 
-    #[cfg(test)]
-    pub fn audit_ice(&self, origin: &str) -> Result<()> {
-        let udp = std::net::UdpSocket::bind(("127.0.0.1", 0))?;
-        udp.set_nonblocking(true)?;
-        let target = self.call(
-            "Target.createTarget",
-            json!({"url":"about:blank","background":true}),
-            None,
-        )?;
-        let attached = self.call(
-            "Target.attachToTarget",
-            json!({"targetId":target["targetId"],"flatten":true}),
-            None,
-        )?;
-        self.call(
-            "Page.navigate",
-            json!({"url":origin}),
-            attached["sessionId"].as_str(),
-        )?;
-        let script = include_str!("../../tests/fixtures/ice.js")
-            .replace("STUN_PORT", &udp.local_addr()?.port().to_string());
-        let ans = self.call(
-            "Runtime.evaluate",
-            json!({"expression":script,"awaitPromise":true,"returnByValue":true}),
-            attached["sessionId"].as_str(),
-        )?;
-        let rows = ans["result"]["value"].as_array().with_context(|| {
-            format!(
-                "ICE 测试未完成 {}",
-                ans["exceptionDetails"]["exception"]["description"]
-            )
-        })?;
-        ensure!(
-            rows.iter()
-                .all(|v| v.as_str().is_some_and(|s| s.contains(" typ relay "))),
-            "发现未经中继的 ICE candidate"
-        );
-        let mut buf = [0; 2048];
-        ensure!(
-            udp.recv_from(&mut buf)
-                .is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock),
-            "发现绕过代理的 UDP"
-        );
-        self.call(
-            "Target.closeTarget",
-            json!({"targetId":target["targetId"]}),
-            None,
-        )?;
-        Ok(())
-    }
-    #[cfg(test)]
-    pub fn navigation_blocked(&self, url: &str) -> Result<bool> {
-        let t = self.call(
-            "Target.createTarget",
-            json!({"url":"about:blank","background":true}),
-            None,
-        )?;
-        let session = self.call(
-            "Target.attachToTarget",
-            json!({"targetId":t["targetId"],"flatten":true}),
-            None,
-        )?;
-        let r = self.call(
-            "Page.navigate",
-            json!({"url":url}),
-            session["sessionId"].as_str(),
-        )?;
-        self.call(
-            "Target.closeTarget",
-            json!({"targetId":t["targetId"]}),
-            None,
-        )?;
-        Ok(r["errorText"].is_string())
-    }
-    pub fn ready_page(&self, p: &Profile) -> Result<()> {
-        let attached = self.call(
-            "Target.attachToTarget",
-            json!({"targetId":self.initial_target,"flatten":true}),
-            None,
-        )?;
-        let session = attached["sessionId"].as_str().context("启动页会话不可用")?;
-        let (tx, rx) = mpsc::channel();
-        self.events.lock().unwrap().insert(session.into(), tx);
-        let _route = Route {
-            routes: self.events.clone(),
-            session: session.into(),
-        };
-        self.call("Page.enable", json!({}), Some(session))?;
-        let frame = self.call("Page.getFrameTree", json!({}), Some(session))?["frameTree"]["frame"]
-            ["id"]
-            .clone();
+    fn await_start(&mut self, listener: TcpListener, url: &str, p: &Profile) -> Result<()> {
         let label = p
             .name
             .replace('&', "&amp;")
             .replace('<', "&lt;")
             .replace('>', "&gt;");
-        let html = include_str!("ready.html").replace("PROFILE_LABEL", &label);
-        self.call(
-            "Page.setDocumentContent",
-            json!({"frameId":frame,"html":html}),
-            Some(session),
-        )?;
-        let (event, _) = rx
-            .recv_timeout(Duration::from_secs(4))
-            .context("首页加载超时")?;
-        ensure!(event == "Page.loadEventFired", "首页尚未就绪");
-        self.call(
-            "Target.detachFromTarget",
-            json!({"sessionId":session}),
-            None,
-        )?;
-        Ok(())
-    }
-    pub fn set_location(&mut self, e: &Environment) -> Result<()> {
-        *self.rules.lock().unwrap() = e.clone();
-        let sessions = self.sessions.lock().unwrap().clone();
-        for s in sessions {
-            let res = self.call(
-                "Emulation.setGeolocationOverride",
-                json!({"latitude":e.lat,"longitude":e.lng,"accuracy":100}),
-                Some(&s),
-            );
-            if self.sessions.lock().unwrap().contains(&s) {
-                res?;
+        let script = format!(
+            r#"<script>
+            (async()=>{{
+              try {{
+                const rows=await {};
+                const expectedZone=new Intl.DateTimeFormat("en", {{timeZone:{}}}).resolvedOptions().timeZone;
+                for (const row of rows) row.expectedZone=expectedZone;
+                await fetch("report?rows="+encodeURIComponent(JSON.stringify(rows)),{{cache:"no-store"}});
+              }} catch {{ document.getElementById("region").textContent="环境校验失败"; }}
+            }})();
+            </script>"#,
+            include_str!("environment-check.js")
+                .trim()
+                .trim_end_matches(';'),
+            serde_json::to_string(&p.env.zone)?.replace('<', r"\u003c")
+        );
+        let body = include_str!("ready.html")
+            .replace("PROFILE_LABEL", &label)
+            .replace("</html>", &(script + "</html>"));
+        let deadline = Instant::now() + Duration::from_secs(25);
+        while Instant::now() < deadline {
+            ensure!(self.child.try_wait()?.is_none(), "Firefox 已提前退出");
+            let (mut conn, _) = match listener.accept() {
+                Ok(pair) => pair,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(15));
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
+            conn.set_read_timeout(Some(Duration::from_millis(350)))?;
+            conn.set_write_timeout(Some(Duration::from_millis(500)))?;
+            let mut reader = BufReader::new((&conn).take(16384));
+            let mut first = String::new();
+            if reader.read_line(&mut first).is_err() {
+                continue;
             }
+            let mut fields = first.split_whitespace();
+            let method = fields.next();
+            let target = fields.next().unwrap_or("");
+            if method != Some("GET") || !target.starts_with(url) {
+                let _ = respond(&mut conn, "404 Not Found", "");
+                continue;
+            }
+            let mut language = String::new();
+            for line in reader.lines().map_while(Result::ok) {
+                if line.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.eq_ignore_ascii_case("Accept-Language") {
+                        language = v.trim().to_owned();
+                    }
+                }
+            }
+            if target == url {
+                respond(&mut conn, "200 OK", &body)?;
+                continue;
+            }
+            if let Some(data) = target.strip_prefix(&format!("{url}report?")) {
+                let rows = url::form_urlencoded::parse(data.as_bytes())
+                    .find(|(k, _)| k == "rows")
+                    .context("环境自检结果缺失")?
+                    .1;
+                let rows: Vec<Value> = serde_json::from_str(&rows)?;
+                ensure!(
+                    rows.len() == 2
+                        && language
+                            .split([',', ';'])
+                            .next()
+                            .is_some_and(|v| v.eq_ignore_ascii_case(&p.env.locale)),
+                    "Firefox 请求语言与配置不一致"
+                );
+                for row in rows {
+                    ensure!(
+                        row["zone"].is_string() && row["zone"] == row["expectedZone"],
+                        "Firefox 时区与配置不一致（{}）",
+                        row["zone"]
+                    );
+                    for field in ["language", "dateLocale", "numberLocale"] {
+                        ensure!(
+                            row[field]
+                                .as_str()
+                                .is_some_and(|v| v.eq_ignore_ascii_case(&p.env.locale)),
+                            "Firefox 的 {field} 与配置不一致（{}）",
+                            row[field]
+                        );
+                    }
+                }
+                respond(&mut conn, "200 OK", "")?;
+                return Ok(());
+            }
+            let _ = respond(&mut conn, "404 Not Found", "");
         }
-        self.env = e.clone();
-        Ok(())
+        bail!("Firefox 未在代理入口完成启动页自检")
+    }
+
+    pub fn tabs(&self) -> Option<usize> {
+        let file =
+            fs::File::open(self.profile.join("sessionstore-backups/recovery.jsonlz4")).ok()?;
+        let mut data = Vec::new();
+        file.take(16 * 1024 * 1024).read_to_end(&mut data).ok()?;
+        let block = data.strip_prefix(b"mozLz40\0")?;
+        let size = u32::from_le_bytes(block.get(..4)?.try_into().ok()?) as usize;
+        if size > 32 * 1024 * 1024 {
+            return None;
+        }
+        let bytes = lz4_flex::block::decompress(block.get(4..)?, size).ok()?;
+        let json: Value = serde_json::from_slice(&bytes).ok()?;
+        json["windows"]
+            .as_array()?
+            .iter()
+            .map(|w| w["tabs"].as_array().map(Vec::len))
+            .sum()
     }
 }
-struct Route {
-    routes: EventRoutes,
-    session: String,
+
+fn respond(s: &mut TcpStream, status: &str, body: &str) -> std::io::Result<()> {
+    write!(s,"HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",body.len())
 }
-impl Drop for Route {
-    fn drop(&mut self) {
-        self.routes.lock().unwrap().remove(&self.session);
-    }
-}
+
 impl Drop for Browser {
     fn drop(&mut self) {
-        let _ = transmit(
-            &self.writer,
-            &json!({"id":self.seq.fetch_add(1,Ordering::Relaxed),"method":"Browser.close"}),
-        );
-        let until = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < until {
-            if self.child.try_wait().ok().flatten().is_some() {
-                return;
-            }
-            thread::sleep(Duration::from_millis(25));
+        if let Some(mut guard) = self.guard.take() {
+            drop(guard.stdin.take());
+            let _ = guard.wait();
         }
-        let _ = self.child.kill();
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = self.child.kill();
+        }
         let _ = self.child.wait();
     }
 }
 
 #[cfg(test)]
-mod control_tests {
+mod tests {
     use super::*;
+    use crate::{runtime, store::Store};
 
     #[test]
-    fn resume_diagnostics_distinguish_rejection_timeout_and_disconnect() {
-        let now = Instant::now();
-        let mut health = ControlHealth::default();
-        for id in 1..=3 {
-            health.resumes.insert(
-                id,
-                ResumeRequest {
-                    session: format!("fixture-{id}"),
-                    sent: now,
-                    rejected: false,
-                },
-            );
+    #[ignore = "requires Firefox and the packaged process guard; run tests/desktop.mjs"]
+    fn desktop_flow_firefox_disconnect() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::open(directory.path().join("store"))?;
+        let profile = Profile {
+            id: crate::store::id(),
+            name: "Network check".into(),
+            env: Environment::default(),
+            auto: false,
+            node: String::new(),
+            ip: String::new(),
+            country: String::new(),
+            expected_ip: None,
+            version: String::new(),
+            error: String::new(),
+            used: 0,
+        };
+        let ipv4 = TcpListener::bind(("127.0.0.1", 0))?;
+        let ipv6 = TcpListener::bind(("::1", 0))?;
+        for origin in [&ipv4, &ipv6] {
+            TcpStream::connect(origin.local_addr()?)?;
+            drop(origin.accept()?);
+            origin.set_nonblocking(true)?;
         }
-        health.reply(1, false);
-        health.reply(2, true);
-        assert!(health
-            .warning(now)
-            .unwrap()
-            .contains("1 个指令被拒绝，0 个超过"));
-        assert!(health.warning(now).is_none());
-        let future = now + Duration::from_secs(11);
-        assert!(health
-            .warning(future)
-            .unwrap()
-            .contains("0 个指令被拒绝，1 个超过"));
-        assert!(health.warning(future).is_none());
-        health.disconnected = true;
-        assert!(health.warning(future).unwrap().contains("控制连接已中断"));
-        assert!(health.warning(future).is_none());
+        let proxy = TcpListener::bind(("127.0.0.1", 0))?;
+        proxy.set_nonblocking(true)?;
+        let gate = Gate::new()?;
+        let proxy_port = proxy.local_addr()?.port();
+        gate.set(Some(proxy_port));
+        let dir = directory.path().join("firefox");
+        preferences(&dir, &profile, gate.port)?;
+        let browser_url = format!("http://localhost:{}/", ipv4.local_addr()?.port());
+        let binary = runtime::firefox(&store);
+        let child = spawn(&binary, &dir, &profile.env, &browser_url)?;
+        let mut browser = Browser {
+            child,
+            guard: None,
+            profile: dir,
+            env: profile.env,
+        };
+        let guard = PathBuf::from(std::env::var("HARBOR_TEST_ENGINE")?)
+            .with_file_name("profile-harbor-guard");
+        browser.guard = Some(supervisor::guard(&guard, browser.child.id())?);
+        let body = format!(
+            r#"<!doctype html><script>
+          (async()=>{{
+            document.cookie="session=local; SameSite=Lax";
+            await fetch("/armed");
+            await new Promise(r=>setTimeout(r,350));
+            const blocked=await Promise.all(["http://127.0.0.1:{}","http://[::1]:{}"].map(async host=>{{
+              try {{await fetch(host+"/direct",{{mode:"no-cors",signal:AbortSignal.timeout(2000)}});return false;}}
+              catch {{return true;}}
+            }}));
+            for(let retry=0;retry<80;retry++) {{
+              try {{await fetch("/result?blocked="+blocked.every(Boolean)+"&cookie="+(document.cookie==="session=local"));break;}}
+              catch {{await new Promise(r=>setTimeout(r,150));}}
+            }}
+          }})()
+        </script>"#,
+            ipv4.local_addr()?.port(),
+            ipv6.local_addr()?.port()
+        );
+        let deadline = Instant::now() + Duration::from_secs(25);
+        let mut interrupted = false;
+        while Instant::now() < deadline {
+            ensure!(browser.child.try_wait()?.is_none(), "test browser exited");
+            let (mut conn, _) = match proxy.accept() {
+                Ok(pair) => pair,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
+            conn.set_read_timeout(Some(Duration::from_secs(1)))?;
+            let mut line = String::new();
+            if BufReader::new((&conn).take(8192))
+                .read_line(&mut line)
+                .is_err()
+            {
+                continue;
+            }
+            let url = line.split_whitespace().nth(1).unwrap_or("");
+            if url == browser_url {
+                respond(&mut conn, "200 OK", &body)?;
+            } else if url == format!("{browser_url}armed") {
+                respond(&mut conn, "200 OK", "")?;
+                drop(conn);
+                thread::sleep(Duration::from_millis(100));
+                gate.set(None);
+                thread::sleep(Duration::from_secs(4));
+                for origin in [&ipv4, &ipv6] {
+                    ensure!(
+                        matches!(origin.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock),
+                        "Firefox contacted a direct origin during the outage"
+                    );
+                }
+                interrupted = true;
+                gate.set(Some(proxy_port));
+            } else if url.starts_with(&format!("{browser_url}result?")) {
+                ensure!(
+                    interrupted && url.ends_with("blocked=true&cookie=true"),
+                    "Unexpected Firefox result: {url}"
+                );
+                respond(&mut conn, "200 OK", "")?;
+                return Ok(());
+            } else {
+                let _ = respond(&mut conn, "404 Not Found", "");
+            }
+        }
+        bail!("no Firefox result after proxy recovery")
     }
 }
