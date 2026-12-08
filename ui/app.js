@@ -192,26 +192,24 @@ function profileCards() {
       button("clone", "复制配置", p.id),
       active ? "" : button("delete", "移入回收目录", p.id, "danger"),
     ].join("");
+    const status = `<span class="pill ${e(p.state)}">${e(states[p.state])}</span>`;
     return `<article class="profile-row">
       <div class="cardhead">
         <div class="identity">
           <div class="avatar" aria-hidden="true">${e(Array.from(p.name)[0])}</div>
-          <div><h3>${e(p.name)}</h3><small>${e(node?.name || "绑定节点已移除")}${zone && p.env.locale ? " · " + e(p.env.locale) : ""}</small></div>
+          <div><div class="identity-title"><h3>${e(p.name)}</h3>${status}</div>
+            <small>${e(node?.name || "绑定节点已移除")}${zone && p.env.locale ? " · " + e(p.env.locale) : ""}</small></div>
         </div>
-        <details class="more" name="profile-actions" data-profile="${e(p.id)}"><summary aria-label="${e(p.name)}的更多操作">更多操作</summary><div class="rowactions">${extra}</div></details>
+        <div class="profile-controls">
+          ${active ? button("stop", "停止", p.id, "stop-profile") : button("start", "启动", p.id, "launch")}
+          <details class="more" name="profile-actions" data-profile="${e(p.id)}"><summary aria-label="${e(p.name)}的更多操作">更多操作</summary><div class="rowactions">${extra}</div></details>
+        </div>
       </div>
       <dl class="network-fields">
         <div><dt>${ipLabel}</dt><dd${p.ip ? "" : ' class="pending"'}>${p.ip ? e(p.ip).replaceAll(":", ":<wbr>") : "待启动校验"}</dd></div>
         <div><dt>${zoneLabel}</dt><dd${zone ? "" : ' class="pending"'}>${e(zone || "待出口校验")}</dd></div>
       </dl>
-      <div class="profile-controls">
-        <div class="profile-health">
-          <span class="pill ${e(p.state)}">${e(states[p.state])}</span>
-          ${p.metrics ? '<small class="profile-metrics">' + e(Math.round(p.metrics.memory)) + ' MB · CPU ' + e(p.metrics.cpu.toFixed(1)) + '%' + (p.metrics.tabs == null ? '' : ' · ' + e(p.metrics.tabs) + ' 个标签页') + '</small>' : ""}
-        </div>
-        ${active ? button("stop", "停止", p.id, "stop-profile") : button("start", "启动", p.id, "launch")}
-      </div>
-
+      ${p.metrics ? '<small class="profile-metrics">' + e(Math.round(p.metrics.memory)) + ' MB · CPU ' + e(p.metrics.cpu.toFixed(1)) + '%' + (p.metrics.tabs == null ? '' : ' · ' + e(p.metrics.tabs) + ' 个标签页') + '</small>' : ""}
       ${p.error ? '<p class="error">' + e(p.error) + "</p>" : ""}
     </article>`;
   }).join("");
@@ -228,7 +226,7 @@ function profilePage() {
     `<button type="button" data-scope="${key}" aria-pressed="${profileScope === key}">${label}</button>`
   ).join("");
   return `<div class="toolbar profile-toolbar"><div class="segments" role="group" aria-label="筛选配置文件">${scopes}</div>
-    <label class="search-box"><input id="search" type="search" placeholder="名称、IP、时区或节点" aria-label="按名称、出口 IP、时区或节点搜索" value="${e(filter)}"></label></div>
+    <label class="search-box"><input id="search" type="search" placeholder="名称、IP、时区或节点" aria-label="按名称、出口 IP、时区或节点搜索" aria-keyshortcuts="Meta+f" value="${e(filter)}"><kbd aria-hidden="true">⌘F</kbd></label></div>
     <div id="cards">${profileCards()}</div>`;
 }
 function nodesPage() {
@@ -256,7 +254,7 @@ function nodesPage() {
           ? button("refresh", "刷新订阅", s.id)
           : button("replace", "更新节点", s.id)) +
         button("removeSource", "移除", s.id, "danger") +
-        '</div></div><details><summary>查看节点</summary><div class="scroll"><table><tbody>' +
+        `</div></div><details data-source="${e(s.id)}"><summary>查看节点</summary><div class="scroll"><table><thead><tr><th scope="col">节点</th><th scope="col">协议</th></tr></thead><tbody>` +
         nodes
           .map(
             (n) =>
@@ -275,21 +273,9 @@ function nodesPage() {
 function historyPage() {
   const launch = activity === "launches",
     rows = state[activity];
-  let html =
-    '<div class="toolbar"><div class="segments">' +
-    button("launches", "启动记录", "", "tab " + (launch ? "selected" : "")) +
-    button(
-      "metrics",
-      "资源采样",
-      "",
-      "tab " + (activity === "metrics" ? "selected" : ""),
-    ) +
-    button(
-      "events",
-      "事件",
-      "",
-      "tab " + (activity === "events" ? "selected" : ""),
-    ) +
+  const tabs = [["launches", "启动记录"], ["metrics", "资源采样"], ["events", "事件"]];
+  let html = '<div class="toolbar"><div class="segments" role="group" aria-label="记录类型">' +
+    tabs.map(([key, label]) => `<button type="button" data-action="${key}" aria-pressed="${activity === key}">${label}</button>`).join("") +
     "</div></div>";
   if (activity === "metrics") {
     html +=
@@ -383,22 +369,18 @@ function trashPanel() {
   );
 }
 function runtimePage() {
-  return (
-    '<div class="panel"><h3>浏览器与地理位置库</h3><p class="muted">可以复用本机 Firefox，也可以安装此版本固定的 Firefox 稳定版。</p><div class="row"><span>Firefox<br><small>' +
-    e(state.firefox ? state.firefoxPath : "尚未安装") +
-    "</small></span>" +
-    button("firefox", "安装并使用固定版本") + (state.managed ? button("systemFirefox","优先使用系统 Firefox") : "") +
-    '</div><div class="row"><span>离线城市库<br><small>IP Geolocation by DB-IP.com · CC BY 4.0 · ' +
-    (state.geo ? "已安装" : "待下载") +
-    "</small></span>" +
-    button("geo", state.geo ? "重新下载" : "下载城市库") +
-    '</div></div><div class="panel"><h3>出口校验</h3><p class="muted">每次启动和切换都会经所选节点访问回显服务。主备服务均失败时会关闭该 Profile 的网络。</p><div class="row"><code>' +
-    e(state.echo) +
-    "</code>" +
-    button("settings", "编辑回显地址") +
-    "</div></div>" +
-    trashPanel()
-  );
+  return `<section class="settings-section">
+    <h2>浏览器与地理位置库</h2><div class="panel">
+      <div class="row"><div>Firefox<small>${e(state.firefox ? state.firefoxPath : "尚未安装")}</small></div>
+        <div class="rowactions">${button("firefox", "安装并使用固定版本")}${state.managed ? button("systemFirefox", "优先使用系统 Firefox") : ""}</div></div>
+      <div class="row"><div>离线城市库<small>${state.geo ? "已安装" : "待下载"} · IP Geolocation by DB-IP.com · CC BY 4.0</small></div>
+        ${button("geo", state.geo ? "重新下载" : "下载城市库")}</div>
+    </div></section>
+    <section class="settings-section"><h2>出口校验</h2><div class="panel">
+      <div class="row"><div>主回显服务<small><code>${e(state.echo)}</code></small></div>${button("settings", "编辑回显地址")}</div>
+    </div><p class="hint">启动和切换节点时会校验出口。主备服务均失败时，此配置文件将断网。</p></section>
+    ${trashPanel()}`;
+
 }
 function draw() {
   if (!state) return;
@@ -414,11 +396,12 @@ function draw() {
   const desc = {
     profiles: state.profiles.length + " 个配置文件 · " + state.nodes.length + " 个代理节点",
     nodes: state.sources.length + " 个来源 · " + state.nodes.length + " 个节点",
-    history: "查看启动耗时、出口校验和故障事件",
-    runtime: "管理本机浏览器、离线数据和出口校验服务",
+    history: "",
+    runtime: "",
   };
   $("title").textContent = names[view];
   $("subtitle").textContent = desc[view];
+  $("subtitle").hidden = !desc[view];
   $("slotCount").textContent = running + " / 5";
   document.querySelectorAll("#slotMeter i").forEach((slot, i) => slot.classList.toggle("used", i < running));
   $("coreDot").classList.toggle("on", state.core);
@@ -438,6 +421,7 @@ function draw() {
         ? button("addSource", "＋ 添加来源", "", "primary")
         : "";
   const expanded = new Set(Array.from(document.querySelectorAll(".more[open]"), (menu) => menu.dataset.profile));
+  const openSources = new Set(Array.from(document.querySelectorAll("details[data-source][open]"), (item) => item.dataset.source));
   if (view === "profiles" && state.profiles.length && $("search") && document.activeElement === $("search")) {
     // Keep focus, selection and IME composition in the current search field.
     $("cards").innerHTML = profileCards();
@@ -450,6 +434,7 @@ function draw() {
     }[view]();
   }
   document.querySelectorAll(".more").forEach((menu) => { menu.open = expanded.has(menu.dataset.profile); });
+  document.querySelectorAll("details[data-source]").forEach((item) => { item.open = openSources.has(item.dataset.source); });
   if ($("metricProfile"))
     $("metricProfile").onchange = async (ev) => {
       metricProfile = ev.target.value;
@@ -712,6 +697,12 @@ async function run(op, payload, msg) {
   }
 }
 document.addEventListener("keydown", (ev) => {
+  if (ev.metaKey && !ev.altKey && !ev.ctrlKey && !ev.shiftKey && ev.key.toLowerCase() === "f" && $("search") && !$("dialog").open) {
+    ev.preventDefault();
+    $("search").focus();
+    $("search").select();
+    return;
+  }
   if (ev.key !== "Escape") return;
   const menu = document.querySelector(".more[open]");
   if (menu) {

@@ -12,14 +12,18 @@
       <div class="brand">
         <img src="icon.png" alt="" /><strong>Profile Harbor</strong>
       </div>
-      <nav aria-label="导航">
+      <nav aria-label="主导航">
+        <div class="nav-group"><h2>工作区</h2>
         <button data-nav="profiles"><span class="nav-icon profiles-icon" aria-hidden="true"></span>配置文件</button>
         <button data-nav="nodes"><span class="nav-icon nodes-icon" aria-hidden="true"></span>节点与订阅</button>
+        </div>
+        <div class="nav-group"><h2>管理</h2>
         <button data-nav="history"><span class="nav-icon history-icon" aria-hidden="true"></span>运行记录</button>
         <button data-nav="runtime"><span class="nav-icon runtime-icon" aria-hidden="true"></span>运行时</button>
+        </div>
       </nav>
       <div class="sidefoot">
-        <div class="capacity"><span>浏览器槽位</span><strong id="slotCount">—</strong></div>
+        <div class="capacity"><span>已用浏览器槽位</span><strong id="slotCount">—</strong></div>
         <div id="slotMeter" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
         <div class="core-state"><i id="coreDot"></i><span id="coreLabel">正在连接管理器</span></div>
       </div>
