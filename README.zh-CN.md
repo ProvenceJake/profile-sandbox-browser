@@ -4,10 +4,10 @@
 <p align="center">
   <img src="https://img.shields.io/badge/macOS-15%2B-334155?style=flat-square" alt="macOS 15+">
   <img src="https://img.shields.io/badge/Mac-Apple_Silicon-21695E?style=flat-square" alt="Apple Silicon">
-  <a href="https://github.com/ProvenceJake/profile-sandbox-browser/releases/tag/v0.11.1"><img src="https://img.shields.io/badge/prerelease-v0.11.1-526581?style=flat-square" alt="0.11.1 预发布版"></a>
+  <a href="https://github.com/ProvenceJake/profile-sandbox-browser/releases/tag/v0.11.2"><img src="https://img.shields.io/badge/prerelease-v0.11.2-526581?style=flat-square" alt="0.11.2 预发布版"></a>
 </p>
 <p align="center"><a href="README.md">English</a> · <strong>简体中文</strong></p>
-<p align="center"><a href="https://github.com/ProvenceJake/profile-sandbox-browser/releases/download/v0.11.1/Profile-Harbor-0.11.1-mac-arm64.zip"><strong>下载 macOS 版</strong></a> · <a href="https://github.com/ProvenceJake/profile-sandbox-browser/releases">版本记录</a> · <a href="https://github.com/ProvenceJake/profile-sandbox-browser/issues">反馈问题</a></p>
+<p align="center"><a href="https://github.com/ProvenceJake/profile-sandbox-browser/releases/download/v0.11.2/Profile-Harbor-0.11.2-mac-arm64.zip"><strong>下载 macOS 版</strong></a> · <a href="https://github.com/ProvenceJake/profile-sandbox-browser/releases">版本记录</a> · <a href="https://github.com/ProvenceJake/profile-sandbox-browser/issues">反馈问题</a></p>
 
 ---
 
@@ -17,13 +17,15 @@
 
 ## 安装与开始使用
 
-从 [macOS 预发布版本](https://github.com/ProvenceJake/profile-sandbox-browser/releases/tag/v0.11.1) 下载 ZIP，解压后打开 Profile Harbor.app。此版本使用临时签名，尚未获得 Developer ID 签名或 Apple 公证。
+从 [macOS 预发布版本](https://github.com/ProvenceJake/profile-sandbox-browser/releases/tag/v0.11.2) 下载 ZIP，解压后打开 Profile Harbor.app。此版本使用临时签名，尚未获得 Developer ID 签名或 Apple 公证。
 
 1. 在「节点与订阅」添加 HTTP/SOCKS5 节点，或导入含 proxies 列表的 Clash/Mihomo YAML 文件或订阅 URL。单个节点的其他受支持协议也可用 YAML 导入。来源中的名称用于在刷新后匹配节点。
 2. 在「配置文件」创建工作区并绑定节点。自动模式首次使用时下载 DB-IP 离线城市库，手动模式可按中文名称选择语言和城市时区，预览当地时间，也支持自定义语言标签、时区和坐标。浏览器与 Mac 共用实际时钟，网页按 Profile 时区显示当地时间。
 3. 点击「启动」。管理器先经绑定节点验证出口，再从 Chrome 检查出口、请求头，以及页面和 Worker 的时区、首选语言、默认日期与数字格式。浏览器首页显示 Profile 名称、语言、时区与当地时间。Chrome 内置界面使用其支持的对应语言。网页地理位置权限继续由用户逐站授权。
 4. 首页逐项显示出口 IP 和时区，停止后标出上次出口，首次启动前显示待校验。运行时可停止浏览器，或在「更多操作」中切换节点。出口地区变化时可更新环境、保留原环境或取消。切换时关闭此 Profile 的旧网络连接，更改时区或语言会重新启动该浏览器。
 5. 关闭管理窗口后可从菜单栏重新打开，或选择停止所有 Profile 并退出。运行记录支持查看事件、启动耗时、P50/P95 和按 Profile 筛选的资源采样。
+
+遇到页面卡住时，可在「运行记录 → 事件」检查 Chrome 是否拒绝了页面恢复指令、超过 10 秒仍未确认，或控制连接已中断。这些事件不含网址和页面内容。
 
 ## 存储与清理
 
@@ -46,6 +48,7 @@ scripts/package.sh
 ```sh
 HARBOR_TEST_ENGINE="$PWD/dist/Profile Harbor.app/Contents/MacOS/mihomo" node tests/desktop.mjs
 MIHOMO_BIN="$PWD/dist/Profile Harbor.app/Contents/MacOS/mihomo" node probes/m0.mjs
+node tests/window-title.mjs
 ```
 
 发布者可为打包脚本设置 MACOS_SIGN_IDENTITY 和 NOTARY_PROFILE，分别用于 Developer ID 签名和 notarytool 凭据配置。构建工作目录为项目内的 .build，发布输出位于 dist，均不进入 Git。

@@ -27,6 +27,59 @@ use std::{
 type Pending = Arc<Mutex<HashMap<u64, Sender<Value>>>>;
 type EventRoutes = Arc<Mutex<HashMap<String, Sender<(String, Value)>>>>;
 type Writer = Arc<Mutex<UnixStream>>;
+
+struct ResumeRequest {
+    session: String,
+    sent: Instant,
+    rejected: bool,
+}
+
+#[derive(Default)]
+struct ControlHealth {
+    resumes: HashMap<u64, ResumeRequest>,
+    disconnected: bool,
+    reported_disconnect: bool,
+}
+
+impl ControlHealth {
+    fn reply(&mut self, id: u64, rejected: bool) {
+        if rejected {
+            if let Some(request) = self.resumes.get_mut(&id) {
+                request.rejected = true;
+            }
+        } else {
+            self.resumes.remove(&id);
+        }
+    }
+
+    fn warning(&mut self, now: Instant) -> Option<String> {
+        if self.disconnected {
+            if self.reported_disconnect {
+                return None;
+            }
+            self.reported_disconnect = true;
+            return Some("浏览器控制连接已中断，无法继续确认页面状态。".into());
+        }
+        let mut rejected = 0;
+        let mut timed_out = 0;
+        self.resumes.retain(|_, request| {
+            if request.rejected {
+                rejected += 1;
+            } else if now.duration_since(request.sent) >= Duration::from_secs(10) {
+                timed_out += 1;
+            } else {
+                return true;
+            }
+            false
+        });
+        (rejected + timed_out > 0).then(|| {
+            format!(
+                "浏览器页面恢复：{rejected} 个指令被拒绝，{timed_out} 个超过 10 秒仍未收到确认。"
+            )
+        })
+    }
+}
+
 fn transmit(writer: &Writer, msg: &Value) -> Result<()> {
     let mut bytes = serde_json::to_vec(msg)?;
     bytes.push(0);
@@ -93,6 +146,7 @@ pub struct Browser {
     initial_target: String,
     writer: Writer,
     pending: Pending,
+    health: Arc<Mutex<ControlHealth>>,
     seq: Arc<AtomicU64>,
     rules: Arc<Mutex<Environment>>,
     sessions: Arc<Mutex<HashSet<String>>>,
@@ -158,6 +212,7 @@ impl Browser {
         let child = cmd.spawn().context("Chrome 启动失败")?;
         let writer = Arc::new(Mutex::new(writer));
         let pending: Pending = Default::default();
+        let health = Arc::new(Mutex::new(ControlHealth::default()));
         let seq = Arc::new(AtomicU64::new(1));
         let rules = Arc::new(Mutex::new(p.env.clone()));
         let sessions = Arc::new(Mutex::new(HashSet::<String>::new()));
@@ -171,6 +226,7 @@ impl Browser {
             events: events.clone(),
             writer: writer.clone(),
             pending: pending.clone(),
+            health: health.clone(),
             seq: seq.clone(),
             rules: rules.clone(),
             env: p.env.clone(),
@@ -190,6 +246,8 @@ impl Browser {
                 if let Some(id) = msg["id"].as_u64() {
                     if let Some(tx) = pending.lock().unwrap().remove(&id) {
                         let _ = tx.send(msg);
+                    } else {
+                        health.lock().unwrap().reply(id, msg.get("error").is_some());
                     }
                     continue;
                 }
@@ -197,6 +255,7 @@ impl Browser {
                 if method == "Target.detachedFromTarget" {
                     if let Some(s) = msg["params"]["sessionId"].as_str() {
                         sessions.lock().unwrap().remove(s);
+                        health.lock().unwrap().resumes.retain(|_, r| r.session != s);
                     }
                 }
                 if matches!(
@@ -257,10 +316,31 @@ impl Browser {
                             json!({"autoAttach":true,"flatten":true,"waitForDebuggerOnStart":true}),
                         );
                     }
-                    let _ = send("Runtime.runIfWaitingForDebugger", json!({}));
+                    let id = seq.fetch_add(1, Ordering::Relaxed);
+                    if params["waitingForDebugger"] == true {
+                        if let Some(s) = session.as_str() {
+                            health.lock().unwrap().resumes.insert(
+                                id,
+                                ResumeRequest {
+                                    session: s.to_owned(),
+                                    sent: Instant::now(),
+                                    rejected: false,
+                                },
+                            );
+                        }
+                    }
+                    if transmit(&writer, &json!({"id":id,"method":"Runtime.runIfWaitingForDebugger","params":{},"sessionId":session})).is_err() {
+                        break;
+                    }
                 }
             }
+            {
+                let mut state = health.lock().unwrap();
+                state.disconnected = true;
+                state.resumes.clear();
+            }
             pending.lock().unwrap().clear();
+            events.lock().unwrap().clear();
         });
         browser.call("Target.setDiscoverTargets", json!({"discover":true}), None)?;
         browser.call(
@@ -285,6 +365,10 @@ impl Browser {
             msg["sessionId"] = json!(s)
         }
         self.pending.lock().unwrap().insert(id, tx);
+        if self.health.lock().unwrap().disconnected {
+            self.pending.lock().unwrap().remove(&id);
+            bail!("浏览器控制连接已中断");
+        }
         let result = transmit(&self.writer, &msg).and_then(|_| {
             Ok(rx
                 .recv_timeout(Duration::from_secs(
@@ -305,6 +389,9 @@ impl Browser {
             );
         }
         Ok(answer["result"].clone())
+    }
+    pub fn take_control_warning(&self) -> Option<String> {
+        self.health.lock().unwrap().warning(Instant::now())
     }
     pub fn tabs(&self) -> Result<usize> {
         Ok(
@@ -639,5 +726,42 @@ impl Drop for Browser {
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod control_tests {
+    use super::*;
+
+    #[test]
+    fn resume_diagnostics_distinguish_rejection_timeout_and_disconnect() {
+        let now = Instant::now();
+        let mut health = ControlHealth::default();
+        for id in 1..=3 {
+            health.resumes.insert(
+                id,
+                ResumeRequest {
+                    session: format!("fixture-{id}"),
+                    sent: now,
+                    rejected: false,
+                },
+            );
+        }
+        health.reply(1, false);
+        health.reply(2, true);
+        assert!(health
+            .warning(now)
+            .unwrap()
+            .contains("1 个指令被拒绝，0 个超过"));
+        assert!(health.warning(now).is_none());
+        let future = now + Duration::from_secs(11);
+        assert!(health
+            .warning(future)
+            .unwrap()
+            .contains("0 个指令被拒绝，1 个超过"));
+        assert!(health.warning(future).is_none());
+        health.disconnected = true;
+        assert!(health.warning(future).unwrap().contains("控制连接已中断"));
+        assert!(health.warning(future).is_none());
     }
 }

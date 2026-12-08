@@ -4,10 +4,10 @@
 <p align="center">
   <img src="https://img.shields.io/badge/macOS-15%2B-334155?style=flat-square" alt="macOS 15+">
   <img src="https://img.shields.io/badge/Mac-Apple_Silicon-21695E?style=flat-square" alt="Apple Silicon">
-  <a href="https://github.com/ProvenceJake/profile-sandbox-browser/releases/tag/v0.11.1"><img src="https://img.shields.io/badge/prerelease-v0.11.1-526581?style=flat-square" alt="0.11.1 prerelease"></a>
+  <a href="https://github.com/ProvenceJake/profile-sandbox-browser/releases/tag/v0.11.2"><img src="https://img.shields.io/badge/prerelease-v0.11.2-526581?style=flat-square" alt="0.11.2 prerelease"></a>
 </p>
 <p align="center"><strong>English</strong> · <a href="README.zh-CN.md">简体中文</a></p>
-<p align="center"><a href="https://github.com/ProvenceJake/profile-sandbox-browser/releases/download/v0.11.1/Profile-Harbor-0.11.1-mac-arm64.zip"><strong>Download for macOS</strong></a> · <a href="https://github.com/ProvenceJake/profile-sandbox-browser/releases">Releases</a> · <a href="https://github.com/ProvenceJake/profile-sandbox-browser/issues">Report an issue</a></p>
+<p align="center"><a href="https://github.com/ProvenceJake/profile-sandbox-browser/releases/download/v0.11.2/Profile-Harbor-0.11.2-mac-arm64.zip"><strong>Download for macOS</strong></a> · <a href="https://github.com/ProvenceJake/profile-sandbox-browser/releases">Releases</a> · <a href="https://github.com/ProvenceJake/profile-sandbox-browser/issues">Report an issue</a></p>
 
 ---
 
@@ -19,7 +19,7 @@ The manager is built with Rust and Tauri 2. Its local WebView interface is in Si
 
 ## Install
 
-Requires macOS 15 or later on Apple Silicon. Download the ZIP from the [macOS prerelease](https://github.com/ProvenceJake/profile-sandbox-browser/releases/tag/v0.11.1), extract it, and open **Profile Harbor.app**. The current build uses an ad hoc signature. Developer ID signing and Apple notarization are pending.
+Requires macOS 15 or later on Apple Silicon. Download the ZIP from the [macOS prerelease](https://github.com/ProvenceJake/profile-sandbox-browser/releases/tag/v0.11.2), extract it, and open **Profile Harbor.app**. The current build uses an ad hoc signature. Developer ID signing and Apple notarization are pending.
 
 ## Use a profile
 
@@ -28,6 +28,8 @@ Requires macOS 15 or later on Apple Silicon. Download the ZIP from the [macOS pr
 3. Click **Start (启动)**. The manager verifies the exit through the selected node, then checks the exit and request language from Chrome. It also checks the time zone, preferred language, and default formatting locale in a page and a worker. The browser’s start page shows the profile name, language, time zone, and local time. Chrome uses the corresponding interface language when available. Websites still need your permission to access geolocation.
 4. On the profile list, check the exit IP and time zone. A new automatic profile shows a pending value until its first check. Use **More actions (更多操作)** to switch nodes. Switching closes the profile’s existing connections. If the exit region changes, you can apply the new settings, keep the previous ones, or cancel. Applying a new time zone or language restarts that browser.
 5. Close the manager window and reopen it from the menu bar, or use the menu bar to stop all profiles and quit. **Activity (运行记录)** shows events, startup times, median and 95th-percentile startup latency, and resource samples by profile.
+
+If a page stalls, open Activity → Events (运行记录 → 事件) to check for page resume commands rejected or unacknowledged after 10 seconds, or a disconnected browser control channel. These events omit URLs and page content.
 
 ## Storage and isolation
 
@@ -50,6 +52,7 @@ The local integration tests require Node.js 22 or later, an available login keyc
 ```sh
 HARBOR_TEST_ENGINE="$PWD/dist/Profile Harbor.app/Contents/MacOS/mihomo" node tests/desktop.mjs
 MIHOMO_BIN="$PWD/dist/Profile Harbor.app/Contents/MacOS/mihomo" node probes/m0.mjs
+node tests/window-title.mjs
 ```
 
 For a signed and notarized release, the packaging script accepts `MACOS_SIGN_IDENTITY` for the Developer ID identity and `NOTARY_PROFILE` for the notarytool credentials profile. Build files in `.build/` and packages in `dist/` are excluded from Git.

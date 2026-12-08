@@ -540,6 +540,12 @@ impl Manager {
             }
             changed = true;
         }
+        for (key, live) in &self.live {
+            if let Some(warning) = live.browser.take_control_warning() {
+                self.store.event(key, &warning);
+                changed = true;
+            }
+        }
         if self.maintenance.elapsed() > Duration::from_secs(3600) {
             self.store.maintenance()?;
             self.maintenance = Instant::now();

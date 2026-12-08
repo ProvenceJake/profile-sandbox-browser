@@ -2,9 +2,13 @@
   if (window !== window.top || !["http:", "https:"].includes(location.protocol))
     return;
   const prefix = "[" + PROFILE_NAME + "] ";
+  let lastPageTitle;
   function update() {
-    if (document.head && !document.title.startsWith(prefix))
-      document.title = prefix + document.title;
+    const title = document.title;
+    if (!document.head || title.startsWith(prefix) || title === lastPageTitle) return;
+    // A page may restore its own title. Only decorate it again when it changes.
+    lastPageTitle = title;
+    document.title = prefix + title;
   }
   document.addEventListener(
     "DOMContentLoaded",

@@ -90,4 +90,24 @@ async function markers(writeValue) {
   } finally { db.close(); }
 }
 
-window.probe = {readContexts, readFormatContexts, markers};
+// A site that owns its tab title must still get another event-loop turn.
+async function checkTitleUpdates() {
+  const nextTurn = () => new Promise(resolve => setTimeout(resolve, 0));
+  let resets = 0;
+  const observer = new MutationObserver(() => {
+    if (document.title !== 'Inbox') {
+      resets++;
+      if (resets === 64) observer.disconnect(); // Bound the old endless loop.
+      document.title = 'Inbox';
+    }
+  });
+  observer.observe(document.head, { childList: true, subtree: true, characterData: true });
+  document.title = 'Inbox';
+  await nextTurn();
+  observer.disconnect();
+  document.title = 'Settings';
+  await nextTurn();
+  return { resets, title: document.title };
+}
+
+window.probe = {readContexts, readFormatContexts, markers, checkTitleUpdates};
