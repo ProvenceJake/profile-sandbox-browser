@@ -213,9 +213,18 @@ pub fn extract(raw: &str) -> Result<(IpAddr, String)> {
     Ok((addr, cc.to_owned()))
 }
 pub fn verify_exit(store: &Store, port: u16) -> Result<(IpAddr, String, String)> {
+    verify_exit_with_proxy(
+        store,
+        reqwest::Proxy::all(format!("http://127.0.0.1:{port}"))?,
+    )
+}
+pub fn verify_exit_with_proxy(
+    store: &Store,
+    proxy: reqwest::Proxy,
+) -> Result<(IpAddr, String, String)> {
     let client = reqwest::blocking::Client::builder()
         .no_proxy()
-        .proxy(reqwest::Proxy::all(format!("http://127.0.0.1:{port}"))?)
+        .proxy(proxy)
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(5))
         .build()?;

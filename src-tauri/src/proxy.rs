@@ -1,17 +1,25 @@
-use crate::store::{atomic, Store};
+use crate::{
+    runtime,
+    store::{atomic, Store},
+};
 use anyhow::{ensure, Context, Result};
 use reqwest::blocking::Client;
 use serde_json::{json, Value};
 use std::{
     fs,
-    net::TcpListener,
+    net::{IpAddr, TcpListener},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::LazyLock,
     thread,
     time::{Duration, Instant},
 };
-use tokio::{net::TcpListener as AsyncListener, runtime::Runtime, sync::watch};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener as AsyncListener, TcpStream},
+    runtime::Runtime,
+    sync::watch,
+};
 static NET: LazyLock<Runtime> = LazyLock::new(|| {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -20,11 +28,91 @@ static NET: LazyLock<Runtime> = LazyLock::new(|| {
         .unwrap()
 });
 
-// Each browser keeps its own loopback endpoint while the verified upstream can change.
-// Every state transition invalidates existing streams before accepting a new destination.
+#[derive(Clone)]
+enum Route {
+    Closed,
+    Open(u16),
+    Checking {
+        upstream: u16,
+        authorization: String,
+    },
+}
+
+// During exit verification only the manager knows this attempt's proxy credential.
+// Remove it before forwarding the request to Mihomo, including for HTTPS CONNECT.
+async fn probe_header(front: &mut TcpStream, authorization: &str) -> Option<Vec<u8>> {
+    let mut request = Vec::new();
+    let mut chunk = [0u8; 1024];
+    while request.len() < 16 * 1024 {
+        let n = front.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        request.extend_from_slice(&chunk[..n]);
+        let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
+            continue;
+        };
+        let mut lines = std::str::from_utf8(&request[..end]).ok()?.split("\r\n");
+        let first = lines.next()?;
+        if !(first.starts_with("GET ") || first.starts_with("CONNECT ")) {
+            return None;
+        }
+        let mut outgoing = first.as_bytes().to_vec();
+        let mut authenticated = false;
+        for line in lines {
+            let (key, value) = line.split_once(':')?;
+            if key.eq_ignore_ascii_case("Proxy-Authorization") {
+                if authenticated || value.trim() != authorization {
+                    return None;
+                }
+                authenticated = true;
+            } else {
+                outgoing.extend_from_slice(b"\r\n");
+                outgoing.extend_from_slice(line.as_bytes());
+            }
+        }
+        if !authenticated {
+            return None;
+        }
+        outgoing.extend_from_slice(&request[end..]);
+        return Some(outgoing);
+    }
+    None
+}
+
+async fn forward(mut front: TcpStream, route: Route) {
+    let (port, header) = match route {
+        Route::Closed => return,
+        Route::Open(port) => (port, None),
+        Route::Checking {
+            upstream,
+            authorization,
+        } => {
+            let Ok(Some(header)) = tokio::time::timeout(
+                Duration::from_secs(2),
+                probe_header(&mut front, &authorization),
+            )
+            .await
+            else {
+                return;
+            };
+            (upstream, Some(header))
+        }
+    };
+    let Ok(mut back) = TcpStream::connect(("127.0.0.1", port)).await else {
+        return;
+    };
+    if let Some(header) = header {
+        if back.write_all(&header).await.is_err() {
+            return;
+        }
+    }
+    let _ = tokio::io::copy_bidirectional(&mut front, &mut back).await;
+}
+
 pub struct Gate {
     pub port: u16,
-    state: watch::Sender<Option<u16>>,
+    state: watch::Sender<Route>,
     task: tokio::task::JoinHandle<()>,
 }
 impl Gate {
@@ -32,22 +120,43 @@ impl Gate {
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         let port = listener.local_addr()?.port();
         listener.set_nonblocking(true)?;
-        let (state, rx) = watch::channel(None::<u16>);
-        let task=NET.spawn(async move{
-            let Ok(l)=AsyncListener::from_std(listener) else{return};
-            while let Ok((mut front,_))=l.accept().await{
-                let mut generation=rx.clone();let upstream=*generation.borrow_and_update();
-                if let Some(port)=upstream {tokio::spawn(async move{
-                    tokio::select! {biased; _=generation.changed()=>{}, _=async {
-                        if let Ok(mut back)=tokio::net::TcpStream::connect(("127.0.0.1",port)).await{let _=tokio::io::copy_bidirectional(&mut front,&mut back).await;}
-                    }=>{} }
-                });}
+        let (state, rx) = watch::channel(Route::Closed);
+        let task = NET.spawn(async move {
+            let Ok(listener) = AsyncListener::from_std(listener) else {
+                return;
+            };
+            while let Ok((front, _)) = listener.accept().await {
+                let mut generation = rx.clone();
+                let route = generation.borrow_and_update().clone();
+                if matches!(route, Route::Closed) {
+                    continue;
+                }
+                tokio::spawn(async move {
+                    tokio::select! { biased;
+                        _ = generation.changed() => {},
+                        _ = forward(front, route) => {},
+                    }
+                });
             }
         });
         Ok(Self { port, state, task })
     }
     pub fn set(&self, port: Option<u16>) {
-        self.state.send_replace(port);
+        self.state
+            .send_replace(port.map_or(Route::Closed, Route::Open));
+    }
+    pub fn verify_exit(&self, store: &Store, upstream: u16, expected: IpAddr) -> Result<()> {
+        let authorization = format!("Bearer {}", uuid::Uuid::new_v4());
+        let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{}", self.port))?
+            .custom_http_auth(authorization.parse()?);
+        self.state.send_replace(Route::Checking {
+            upstream,
+            authorization,
+        });
+        let actual = runtime::verify_exit_with_proxy(store, proxy);
+        self.set(None);
+        ensure!(actual?.0 == expected, "Firefox 代理入口出口不一致");
+        Ok(())
     }
 }
 impl Drop for Gate {
@@ -182,5 +291,88 @@ impl Drop for Core {
         for f in ["nodes.yaml", "config.yaml", "api.sock"] {
             let _ = fs::remove_file(self.dir.join(f));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpStream;
+
+    #[test]
+    fn browser_stays_offline_during_exit_check() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::open(root.path().to_owned())?;
+        store.setting_set("echo", "https://example.invalid/echo")?;
+        store.setting_set("fallback", "http://localhost/echo")?;
+        let gate = Gate::new()?;
+        let upstream = TcpListener::bind(("127.0.0.1", 0))?;
+        let upstream_port = upstream.local_addr()?.port();
+        let gate_port = gate.port;
+        let checked = thread::spawn(move || {
+            // Deliberately return a different exit. A failed check must leave the gate closed.
+            let result = gate.verify_exit(&store, upstream_port, "8.8.8.8".parse().unwrap());
+            (gate, result)
+        });
+        upstream.set_nonblocking(true)?;
+        let request_at_upstream = |method: &str| -> Result<TcpStream> {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            let echo = loop {
+                match upstream.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(err)
+                        if err.kind() == std::io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        thread::sleep(Duration::from_millis(10))
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            };
+            echo.set_read_timeout(Some(Duration::from_secs(2)))?;
+            let mut reader = BufReader::new(&echo);
+            let mut line = String::new();
+            reader.read_line(&mut line)?;
+            assert!(line.starts_with(method));
+            loop {
+                line.clear();
+                assert!(reader.read_line(&mut line)? > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                assert!(!line
+                    .to_ascii_lowercase()
+                    .starts_with("proxy-authorization:"));
+            }
+            Ok(echo)
+        };
+        // Verify CONNECT credentials reach the gate but never the upstream proxy.
+        request_at_upstream("CONNECT ")?
+            .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")?;
+        let mut echo = request_at_upstream("GET ")?;
+        let denied = |request: &[u8]| -> Result<()> {
+            let mut browser = TcpStream::connect(("127.0.0.1", gate_port))?;
+            browser.set_read_timeout(Some(Duration::from_secs(2)))?;
+            browser.write_all(request)?;
+            let mut reply = [0; 1];
+            match browser.read(&mut reply) {
+                Ok(0) => (),
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => (),
+                other => panic!("browser connection was not rejected: {other:?}"),
+            }
+            Ok(())
+        };
+        denied(b"GET http://localhost/browse HTTP/1.1\r\nHost: localhost\r\n\r\n")?;
+        denied(b"CONNECT localhost:443 HTTP/1.1\r\nHost: localhost\r\n\r\n")?;
+        assert_eq!(
+            upstream.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        echo.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\n9.9.9.9")?;
+        let (_gate, result) = checked.join().unwrap();
+        assert!(result.unwrap_err().to_string().contains("出口不一致"));
+        denied(b"GET http://localhost/ HTTP/1.1\r\n\r\n")?;
+        Ok(())
     }
 }

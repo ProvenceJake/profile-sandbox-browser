@@ -474,12 +474,7 @@ impl Manager {
             }
             (self.phase)(key, "正在检查浏览器出口、时区和语言");
             if let Some(l) = self.live.get_mut(key) {
-                l.gate.set(Some(port));
-                ensure!(
-                    runtime::verify_exit(&self.store, l.gate.port)?.0 == ip,
-                    "Firefox 代理入口出口不一致"
-                );
-                l.paused = false;
+                l.gate.verify_exit(&self.store, port, ip)?;
                 self.store.db.execute(
                     "UPDATE launches SET ip=?,country=? WHERE id=?",
                     params![p.ip, p.country, l.launch],
@@ -496,13 +491,10 @@ impl Manager {
                 )?;
                 let pid = browser.child.id();
                 self.track(pid, &dir)?;
-                gate.set(Some(port));
-                if !runtime::verify_exit(&self.store, gate.port).is_ok_and(|actual| actual.0 == ip)
-                {
-                    gate.set(None);
+                if let Err(error) = gate.verify_exit(&self.store, port, ip) {
                     drop(browser);
                     self.forget(pid);
-                    bail!("Firefox 代理入口出口不一致");
+                    return Err(error);
                 }
                 let launch = store::id();
                 let ms = started.elapsed().as_millis() as i64;
@@ -518,11 +510,14 @@ impl Manager {
                         launch,
                         sample,
                         stats: json!({"memory":memory,"cpu":0,"tabs":Value::Null,"ready":ms}),
-                        paused: false,
+                        paused: true,
                     },
                 );
             }
             self.store.save(&p)?;
+            let live = self.live.get_mut(key).context("Firefox 会话已结束")?;
+            live.gate.set(Some(port));
+            live.paused = false;
             self.store.event(key, "出口与浏览器环境自检通过");
             Ok(json!({"ok":true}))
         })();
