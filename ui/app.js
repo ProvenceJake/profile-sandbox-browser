@@ -17,6 +17,7 @@ const states = {
   Error: "需处理",
   Paused: "已断网",
 };
+let nodesById = new Map();
 let state,
   view = "profiles",
   activity = "launches",
@@ -143,6 +144,7 @@ let metricProfile = "",
   report = { samples: [], n: 0 };
 async function sync() {
   state = await invoke("snapshot");
+  nodesById = new Map(state.nodes.map((node) => [node.id, node]));
   if (view === "history" && activity === "metrics")
     report = await invoke("metrics", { id: metricProfile });
   draw();
@@ -161,15 +163,25 @@ function empty(title, description, action, label) {
 const info = (label, value) =>
   '<div><small class="detail">' + e(label) + "</small>" + e(value) + "</div>";
 function profileCards() {
-  const items = state.profiles.filter((p) =>
-    (profileScope === "all" || p.state === "Running") &&
-    p.name.toLowerCase().includes(filter.trim().toLowerCase()),
-  );
-  if (!items.length) return filter.trim() ? empty("没有匹配的配置文件", "试试其他名称。") : empty("没有运行中的配置", "启动后可在这里查看出口和资源占用。");
+  const words = filter.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const items = state.profiles.filter((p) => {
+    if (profileScope === "running" && p.state !== "Running") return false;
+    if (profileScope === "attention" && !["Paused", "Error"].includes(p.state)) return false;
+    if (!words.length) return true;
+    const zone = !p.auto || p.ip ? p.env.zone : "";
+    const fields = [p.name, p.ip, zone, nodesById.get(p.node)?.name]
+      .filter(Boolean).map((field) => field.toLowerCase());
+    return words.every((word) => fields.some((field) => field.includes(word)));
+  });
+  if (!items.length) {
+    if (words.length) return empty("没有匹配的配置文件", "试试其他名称、出口 IP、时区或节点。");
+    if (profileScope === "attention") return empty("没有待处理的配置文件", "已断网或出错的配置会显示在这里。");
+    return empty("没有运行中的配置", "启动后可在这里查看出口和资源占用。");
+  }
   return items.map((p) => {
     const live = p.state === "Running";
     const active = live || p.state === "Paused";
-    const node = state.nodes.find((n) => n.id === p.node);
+    const node = nodesById.get(p.node);
     const ipLabel = p.ip && !live ? "上次出口 IP" : "出口 IP";
     const zone = p.auto && !p.ip ? "" : p.env.zone;
     const zoneLabel = p.auto && p.ip && !live ? "上次出口时区" : "时区";
@@ -212,11 +224,11 @@ function profilePage() {
       state.nodes.length ? "new" : "addSource",
       state.nodes.length ? "创建配置文件" : "先添加节点",
     );
-  const scopes = [["all", "全部"], ["running", "运行中"]].map(([key, label]) =>
+  const scopes = [["all", "全部"], ["running", "运行中"], ["attention", "需处理"]].map(([key, label]) =>
     `<button type="button" data-scope="${key}" aria-pressed="${profileScope === key}">${label}</button>`
   ).join("");
   return `<div class="toolbar profile-toolbar"><div class="segments" role="group" aria-label="筛选配置文件">${scopes}</div>
-    <label class="search-box"><input id="search" type="search" placeholder="搜索配置名称" aria-label="搜索配置文件" value="${e(filter)}"></label></div>
+    <label class="search-box"><input id="search" type="search" placeholder="名称、IP、时区或节点" aria-label="按名称、出口 IP、时区或节点搜索" value="${e(filter)}"></label></div>
     <div id="cards">${profileCards()}</div>`;
 }
 function nodesPage() {
@@ -426,12 +438,17 @@ function draw() {
         ? button("addSource", "＋ 添加来源", "", "primary")
         : "";
   const expanded = new Set(Array.from(document.querySelectorAll(".more[open]"), (menu) => menu.dataset.profile));
-  $("content").innerHTML = {
-    profiles: profilePage,
-    nodes: nodesPage,
-    history: historyPage,
-    runtime: runtimePage,
-  }[view]();
+  if (view === "profiles" && state.profiles.length && $("search") && document.activeElement === $("search")) {
+    // Keep focus, selection and IME composition in the current search field.
+    $("cards").innerHTML = profileCards();
+  } else {
+    $("content").innerHTML = {
+      profiles: profilePage,
+      nodes: nodesPage,
+      history: historyPage,
+      runtime: runtimePage,
+    }[view]();
+  }
   document.querySelectorAll(".more").forEach((menu) => { menu.open = expanded.has(menu.dataset.profile); });
   if ($("metricProfile"))
     $("metricProfile").onchange = async (ev) => {
@@ -802,7 +819,7 @@ document.addEventListener("click", async (ev) => {
       if (busy) notice(String(ev.payload) + "…");
     });
     await window.__TAURI__.event.listen("harbor-updated", () => {
-      if (!busy && !$("dialog").open && document.activeElement?.id !== "search" && !document.activeElement?.closest(".more[open]"))
+      if (!busy && !$("dialog").open && !document.activeElement?.closest(".more[open]"))
         sync().catch((err) => notice(String(err), true));
     });
   } catch (err) {

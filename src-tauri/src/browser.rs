@@ -4,12 +4,13 @@ use crate::{
     supervisor,
 };
 use anyhow::{bail, ensure, Context, Result};
+use serde::{de::IgnoredAny, Deserialize};
 use serde_json::{json, Value};
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
-    os::fd::AsRawFd,
+    os::{fd::AsRawFd, unix::fs::MetadataExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
@@ -19,7 +20,7 @@ use std::{
 pub struct Browser {
     pub child: Child,
     guard: Option<Child>,
-    profile: PathBuf,
+    tab_cache: TabCount,
     pub env: Environment,
 }
 
@@ -205,7 +206,7 @@ impl Browser {
         let mut browser = Self {
             child,
             guard: None,
-            profile: dir.into(),
+            tab_cache: TabCount::new(dir),
             env: p.env.clone(),
         };
         browser.guard = Some(supervisor::guard(guard_exe, browser.child.id())?);
@@ -288,23 +289,75 @@ impl Browser {
         bail!("Firefox 未在代理入口完成启动页自检")
     }
 
-    pub fn tabs(&self) -> Option<usize> {
-        let file =
-            fs::File::open(self.profile.join("sessionstore-backups/recovery.jsonlz4")).ok()?;
-        let mut data = Vec::new();
-        file.take(16 * 1024 * 1024).read_to_end(&mut data).ok()?;
+    pub fn tabs(&mut self) -> Option<usize> {
+        self.tab_cache.read()
+    }
+}
+
+struct TabCount {
+    file: PathBuf,
+    saved: Option<(fs::Metadata, usize)>,
+}
+
+impl TabCount {
+    fn new(profile: &Path) -> Self {
+        Self {
+            file: profile.join("sessionstore-backups/recovery.jsonlz4"),
+            saved: None,
+        }
+    }
+
+    fn same_revision(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+        a.dev() == b.dev()
+            && a.ino() == b.ino()
+            && a.len() == b.len()
+            && a.mtime() == b.mtime()
+            && a.mtime_nsec() == b.mtime_nsec()
+            && a.ctime() == b.ctime()
+            && a.ctime_nsec() == b.ctime_nsec()
+    }
+
+    fn read(&mut self) -> Option<usize> {
+        let mut file = fs::File::open(&self.file).ok()?;
+        let revision = file.metadata().ok()?;
+        if let Some((previous, count)) = &self.saved {
+            if Self::same_revision(&revision, previous) {
+                return Some(*count);
+            }
+        }
+        self.saved = None;
+        const MAX_COMPRESSED: u64 = 16 * 1024 * 1024;
+        if revision.len() > MAX_COMPRESSED {
+            return None;
+        }
+        let mut data = Vec::with_capacity(revision.len() as usize);
+        (&mut file)
+            .take(MAX_COMPRESSED + 1)
+            .read_to_end(&mut data)
+            .ok()?;
+        if data.len() as u64 != revision.len()
+            || !Self::same_revision(&revision, &file.metadata().ok()?)
+        {
+            return None;
+        }
         let block = data.strip_prefix(b"mozLz40\0")?;
         let size = u32::from_le_bytes(block.get(..4)?.try_into().ok()?) as usize;
         if size > 32 * 1024 * 1024 {
             return None;
         }
         let bytes = lz4_flex::block::decompress(block.get(4..)?, size).ok()?;
-        let json: Value = serde_json::from_slice(&bytes).ok()?;
-        json["windows"]
-            .as_array()?
-            .iter()
-            .map(|w| w["tabs"].as_array().map(Vec::len))
-            .sum()
+        #[derive(Deserialize)]
+        struct Session {
+            windows: Vec<Window>,
+        }
+        #[derive(Deserialize)]
+        struct Window {
+            tabs: Vec<IgnoredAny>,
+        }
+        let session: Session = serde_json::from_slice(&bytes).ok()?;
+        let count = session.windows.iter().map(|window| window.tabs.len()).sum();
+        self.saved = Some((revision, count));
+        Some(count)
     }
 }
 
@@ -329,6 +382,36 @@ impl Drop for Browser {
 mod tests {
     use super::*;
     use crate::{runtime, store::Store};
+
+    fn write_session(path: &Path, windows: Value) -> Result<()> {
+        let mut data = b"mozLz40\0".to_vec();
+        data.extend(lz4_flex::compress_prepend_size(&serde_json::to_vec(
+            &json!({"windows":windows}),
+        )?));
+        atomic(path, &data)
+    }
+
+    #[test]
+    fn tab_count_tracks_firefox_recovery_replacements() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut tabs = TabCount::new(dir.path());
+        fs::create_dir(dir.path().join("sessionstore-backups"))?;
+        assert_eq!(tabs.read(), None);
+        write_session(&tabs.file, json!([{"tabs":[{},{}]}, {"tabs":[{}]}]))?;
+        assert_eq!(tabs.read(), Some(3));
+        assert_eq!(tabs.read(), Some(3));
+        write_session(&tabs.file, json!([{"tabs":[{}]}]))?;
+        assert_eq!(tabs.read(), Some(1));
+        fs::write(&tabs.file, b"incomplete")?;
+        assert_eq!(tabs.read(), None);
+        write_session(&tabs.file, json!([{"closedTabs":[]}]))?;
+        assert_eq!(tabs.read(), None);
+        write_session(&tabs.file, json!([]))?;
+        assert_eq!(tabs.read(), Some(0));
+        fs::remove_file(&tabs.file)?;
+        assert_eq!(tabs.read(), None);
+        Ok(())
+    }
 
     #[test]
     fn startup_request_must_match_the_complete_language_order() {
@@ -421,7 +504,7 @@ mod tests {
         let mut browser = Browser {
             child,
             guard: None,
-            profile: dir,
+            tab_cache: TabCount::new(&dir),
             env: profile.env,
         };
         let guard = PathBuf::from(std::env::var("HARBOR_TEST_ENGINE")?)

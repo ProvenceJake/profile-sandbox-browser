@@ -603,20 +603,22 @@ impl Manager {
             }
             return Ok(true);
         }
-        if self.sampled.elapsed() > Duration::from_secs(10) {
-            self.sampled = Instant::now();
+        if !self.live.is_empty() && self.sampled.elapsed() > Duration::from_secs(10) {
+            let sampled_at = store::now();
+            let tx = self.store.db.transaction()?;
+            let mut insert = tx.prepare("INSERT INTO metrics VALUES(?,?,?,?,?)")?;
             for l in self.live.values_mut() {
                 let (memory, cpu) = l.sample.sample(l.browser.child.id() as i32);
                 let tabs = l.browser.tabs();
                 l.stats["memory"] = json!(memory);
                 l.stats["cpu"] = json!(cpu);
                 l.stats["tabs"] = json!(tabs);
-                self.store.db.execute(
-                    "INSERT INTO metrics VALUES(?,?,?,?,?)",
-                    params![l.launch, store::now(), memory, cpu, tabs],
-                )?;
-                changed = true;
+                insert.execute(params![l.launch, sampled_at, memory, cpu, tabs])?;
             }
+            drop(insert);
+            tx.commit()?;
+            self.sampled = Instant::now();
+            changed = true;
         }
         Ok(changed)
     }

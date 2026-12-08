@@ -4,10 +4,10 @@
 <p align="center">
   <img src="https://img.shields.io/badge/macOS-15%2B-334155?style=flat-square" alt="macOS 15+">
   <img src="https://img.shields.io/badge/Mac-Apple_Silicon-21695E?style=flat-square" alt="Apple Silicon">
-  <a href="https://github.com/ProvenceJake/profile-sandbox-browser/releases/tag/v0.12.1"><img src="https://img.shields.io/badge/prerelease-v0.12.1-526581?style=flat-square" alt="0.12.1 prerelease"></a>
+  <a href="https://github.com/ProvenceJake/profile-sandbox-browser/releases/tag/v0.13.0"><img src="https://img.shields.io/badge/prerelease-v0.13.0-526581?style=flat-square" alt="0.13.0 prerelease"></a>
 </p>
 <p align="center"><strong>English</strong> · <a href="README.zh-CN.md">简体中文</a></p>
-<p align="center"><a href="https://github.com/ProvenceJake/profile-sandbox-browser/releases/download/v0.12.1/Profile-Harbor-0.12.1-mac-arm64.zip"><strong>Download for macOS</strong></a> · <a href="https://github.com/ProvenceJake/profile-sandbox-browser/releases">Releases</a> · <a href="https://github.com/ProvenceJake/profile-sandbox-browser/issues">Report an issue</a></p>
+<p align="center"><a href="https://github.com/ProvenceJake/profile-sandbox-browser/releases/download/v0.13.0/Profile-Harbor-0.13.0-mac-arm64.zip"><strong>Download for macOS</strong></a> · <a href="https://github.com/ProvenceJake/profile-sandbox-browser/releases">Releases</a> · <a href="https://github.com/ProvenceJake/profile-sandbox-browser/issues">Report an issue</a></p>
 
 ---
 
@@ -19,14 +19,14 @@ The manager is built with Rust and Tauri 2. Its local WebView interface is in Si
 
 ## Install
 
-Requires macOS 15 or later on Apple Silicon. Download the ZIP from the [macOS prerelease](https://github.com/ProvenceJake/profile-sandbox-browser/releases/tag/v0.12.1), extract it, and open **Profile Harbor.app**. The current build uses an ad hoc signature. Developer ID signing and Apple notarization are pending.
+Requires macOS 15 or later on Apple Silicon. Download the ZIP from the [macOS prerelease](https://github.com/ProvenceJake/profile-sandbox-browser/releases/tag/v0.13.0), extract it, and open **Profile Harbor.app**. The current build uses an ad hoc signature. Developer ID signing and Apple notarization are pending.
 
 ## Use a profile
 
 1. Open **Nodes & subscriptions (节点与订阅)**. Add an HTTP or SOCKS5 proxy, import a Clash/Mihomo YAML configuration with a `proxies` list, or enter a subscription URL. YAML imports also support individual nodes using other supported protocols. When you refresh a source, the app matches its nodes by name.
 2. In **Profiles (配置文件)**, create a profile and select its node. Automatic mode downloads the DB-IP offline city database on first use and derives the local settings from the exit IP. Manual mode lets you select a language and city time zone, preview the local time, or enter a language tag, time zone, and coordinates. Firefox uses the Mac’s clock and displays local time in the profile’s time zone.
 3. Click **Start (启动)**. The manager verifies the exit through the selected node and the profile’s proxy port. Before opening the proxy to external traffic, the manager checks the full Accept-Language header on both local startup requests and the ordered language list in the page and its worker. It also checks the time zone, preferred language, and default date and number locales. Any mismatch stops startup. The browser’s start page shows the profile name, language, time zone, and local time. Interface translation depends on the language packs installed in Firefox. Websites still need your permission to access geolocation.
-4. On the profile list, check the exit IP and time zone. A new automatic profile shows a pending value until its first check. Use **More actions (更多操作)** to switch nodes. Switching closes the profile’s existing connections. If the exit region changes, you can apply the new settings, keep the previous ones, or cancel. Applying a new time zone or language restarts that browser.
+4. Search the profile list by name, exit IP, time zone, or node. Combine terms with spaces. Select **Needs attention (需处理)** to see disconnected profiles and errors. A new automatic profile shows a pending value until its first check. Use **More actions (更多操作)** to switch nodes. Switching closes the profile’s existing connections. If the exit region changes, you can apply the new settings, keep the previous ones, or cancel. Applying a new time zone or language restarts that browser.
 5. Close the manager window and reopen it from the menu bar, or use the menu bar to stop all profiles and quit. **Activity (运行记录)** shows events, startup times, median and 95th-percentile startup latency, and resource samples by profile.
 
 Firefox uses a fresh data directory inside each Profile Harbor workspace. Existing node bindings and history carry over from the Chrome release. When the Firefox build exposes a different default date or number locale from the profile, startup stops and Activity shows the observed value. An optional fixed exit IP in the profile editor blocks startup or switching when the observed IP differs.
