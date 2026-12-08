@@ -23,6 +23,110 @@ pub struct Browser {
     pub env: Environment,
 }
 
+fn profile_languages(locale: &str) -> Vec<&str> {
+    let mut languages = vec![locale];
+    if let Some((base, _)) = locale.split_once('-') {
+        languages.push(base);
+    }
+    languages
+}
+
+fn check_request_languages(mut reader: impl BufRead, expected: &[&str]) -> Result<()> {
+    let mut index = 0;
+    let mut previous_quality = 1000;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        ensure!(
+            reader.read_line(&mut line)? > 0 && line.ends_with('\n'),
+            "Firefox 请求头不完整"
+        );
+        let header = line.trim_end_matches(['\r', '\n']);
+        if header.is_empty() {
+            break;
+        }
+        let (key, value) = header.split_once(':').context("Firefox 请求头格式错误")?;
+        if !key.eq_ignore_ascii_case("Accept-Language") {
+            continue;
+        }
+        for entry in value.split(',') {
+            let mut parts = entry.split(';');
+            let tag = parts.next().unwrap_or("").trim();
+            ensure!(
+                expected
+                    .get(index)
+                    .is_some_and(|v| tag.eq_ignore_ascii_case(v)),
+                "Firefox 请求语言列表与配置不一致"
+            );
+            let quality = match parts.next() {
+                None => 1000,
+                Some(parameter) => {
+                    let (key, value) = parameter
+                        .trim()
+                        .split_once('=')
+                        .context("Firefox 语言权重格式错误")?;
+                    let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
+                    ensure!(
+                        key.eq_ignore_ascii_case("q")
+                            && matches!(whole, "0" | "1")
+                            && fraction.len() <= 3
+                            && fraction.bytes().all(|b| b.is_ascii_digit())
+                            && parts.next().is_none(),
+                        "Firefox 语言权重格式错误"
+                    );
+                    let decimals =
+                        fraction.parse::<u16>().unwrap_or(0) * 10u16.pow(3 - fraction.len() as u32);
+                    if whole == "1" {
+                        1000 + decimals
+                    } else {
+                        decimals
+                    }
+                }
+            };
+            ensure!(
+                quality > 0 && quality <= previous_quality,
+                "Firefox 请求语言优先级与配置不一致"
+            );
+            previous_quality = quality;
+            index += 1;
+        }
+    }
+    ensure!(index == expected.len(), "Firefox 请求语言列表与配置不一致");
+    Ok(())
+}
+
+fn check_environments(rows: &[Value], expected: &[&str]) -> Result<()> {
+    ensure!(rows.len() == 2, "Firefox 页面或 Worker 自检结果缺失");
+    for (context, row) in ["页面", "Worker"].into_iter().zip(rows) {
+        let languages = row["languages"]
+            .as_array()
+            .context(format!("Firefox {context}语言列表缺失"))?;
+        ensure!(
+            languages.len() == expected.len()
+                && languages
+                    .iter()
+                    .zip(expected)
+                    .all(|(v, tag)| v.as_str().is_some_and(|v| v.eq_ignore_ascii_case(tag))),
+            "Firefox {context}语言列表与配置不一致"
+        );
+        ensure!(
+            row["zone"].is_string() && row["zone"] == row["expectedZone"],
+            "Firefox {context}时区与配置不一致（{}）",
+            row["zone"]
+        );
+        for field in ["language", "dateLocale", "numberLocale"] {
+            ensure!(
+                row[field]
+                    .as_str()
+                    .is_some_and(|v| v.eq_ignore_ascii_case(expected[0])),
+                "Firefox {context}的 {field} 与配置不一致（{}）",
+                row[field]
+            );
+        }
+    }
+    Ok(())
+}
+
 fn preferences(dir: &Path, p: &Profile, port: u16) -> Result<()> {
     fs::create_dir_all(dir)?;
     if let Ok(file) = fs::File::open(dir.join(".parentlock")) {
@@ -34,10 +138,6 @@ fn preferences(dir: &Path, p: &Profile, port: u16) -> Result<()> {
                 && lock.l_type == libc::F_UNLCK,
             "此 Firefox 配置正在使用"
         );
-    }
-    let mut langs = vec![p.env.locale.as_str()];
-    if let Some((base, _)) = p.env.locale.split_once('-') {
-        langs.push(base);
     }
     let geo = json!({"location":{"lat":p.env.lat,"lng":p.env.lng},"accuracy":100.0});
     let settings = json!({
@@ -52,7 +152,7 @@ fn preferences(dir: &Path, p: &Profile, port: u16) -> Result<()> {
         "network.captive-portal-service.enabled":false,"network.connectivity-service.enabled":false,
         "media.peerconnection.enabled":false,"browser.startup.homepage":"about:blank",
         "browser.startup.page":0,"browser.shell.checkDefaultBrowser":false,
-        "intl.accept_languages":langs.join(","),"intl.locale.requested":p.env.locale,
+        "intl.accept_languages":profile_languages(&p.env.locale).join(","),"intl.locale.requested":p.env.locale,
         "intl.regional_prefs.use_os_locales":false,
         "geo.provider.use_corelocation":false,"geo.provider.network.url":format!("data:application/json,{geo}"),
         "browser.cache.disk.smart_size.enabled":false,"browser.cache.disk.capacity":512000
@@ -138,6 +238,8 @@ impl Browser {
         let body = include_str!("ready.html")
             .replace("PROFILE_LABEL", &label)
             .replace("</html>", &(script + "</html>"));
+        let expected = profile_languages(&p.env.locale);
+        let mut served_page = false;
         let deadline = Instant::now() + Duration::from_secs(25);
         while Instant::now() < deadline {
             ensure!(self.child.try_wait()?.is_none(), "Firefox 已提前退出");
@@ -163,51 +265,21 @@ impl Browser {
                 let _ = respond(&mut conn, "404 Not Found", "");
                 continue;
             }
-            let mut language = String::new();
-            for line in reader.lines().map_while(Result::ok) {
-                if line.is_empty() {
-                    break;
-                }
-                if let Some((k, v)) = line.split_once(':') {
-                    if k.eq_ignore_ascii_case("Accept-Language") {
-                        language = v.trim().to_owned();
-                    }
-                }
-            }
             if target == url {
+                check_request_languages(reader, &expected)?;
                 respond(&mut conn, "200 OK", &body)?;
+                served_page = true;
                 continue;
             }
             if let Some(data) = target.strip_prefix(&format!("{url}report?")) {
+                ensure!(served_page, "Firefox 尚未完成启动页请求校验");
+                check_request_languages(reader, &expected)?;
                 let rows = url::form_urlencoded::parse(data.as_bytes())
                     .find(|(k, _)| k == "rows")
                     .context("环境自检结果缺失")?
                     .1;
                 let rows: Vec<Value> = serde_json::from_str(&rows)?;
-                ensure!(
-                    rows.len() == 2
-                        && language
-                            .split([',', ';'])
-                            .next()
-                            .is_some_and(|v| v.eq_ignore_ascii_case(&p.env.locale)),
-                    "Firefox 请求语言与配置不一致"
-                );
-                for row in rows {
-                    ensure!(
-                        row["zone"].is_string() && row["zone"] == row["expectedZone"],
-                        "Firefox 时区与配置不一致（{}）",
-                        row["zone"]
-                    );
-                    for field in ["language", "dateLocale", "numberLocale"] {
-                        ensure!(
-                            row[field]
-                                .as_str()
-                                .is_some_and(|v| v.eq_ignore_ascii_case(&p.env.locale)),
-                            "Firefox 的 {field} 与配置不一致（{}）",
-                            row[field]
-                        );
-                    }
-                }
+                check_environments(&rows, &expected)?;
                 respond(&mut conn, "200 OK", "")?;
                 return Ok(());
             }
@@ -257,6 +329,59 @@ impl Drop for Browser {
 mod tests {
     use super::*;
     use crate::{runtime, store::Store};
+
+    #[test]
+    fn startup_request_must_match_the_complete_language_order() {
+        let expected = profile_languages("en-US");
+        for header in [
+            "Accept-Language: EN-us, en;q=0.5\r\n\r\n",
+            "accept-language: en-US\r\nAccept-Language: en;q=0.8\r\n\r\n",
+        ] {
+            assert!(check_request_languages(header.as_bytes(), &expected).is_ok());
+        }
+        for header in [
+            "\r\n",
+            "Accept-Language: en-US\r\n\r\n",
+            "Accept-Language: en-US,en,zh-CN\r\n\r\n",
+            "Accept-Language: en,en-US\r\n\r\n",
+            "Accept-Language: en-US,en,en\r\n\r\n",
+            "Accept-Language: en-US,en,\r\n\r\n",
+            "Accept-Language: en-US;q=0.2,en;q=1\r\n\r\n",
+            "Accept-Language: en-US,en;q=0\r\n\r\n",
+            "Accept-Language: en-US,en;q=bogus\r\n\r\n",
+            "Accept-Language: en-US,en\r\n",
+        ] {
+            assert!(
+                check_request_languages(header.as_bytes(), &expected).is_err(),
+                "{header:?}"
+            );
+        }
+        assert_eq!(profile_languages("de"), vec!["de"]);
+        assert_eq!(profile_languages("zh-Hant-TW"), vec!["zh-Hant-TW", "zh"]);
+    }
+
+    #[test]
+    fn startup_requires_matching_page_and_worker_languages() {
+        let expected = profile_languages("en-US");
+        let valid = json!({"language":"en-US", "languages":["en-US","en"],
+            "zone":"UTC", "expectedZone":"UTC","dateLocale":"en-US","numberLocale":"en-US"});
+        let rows = [valid.clone(), valid];
+        assert!(check_environments(&rows, &expected).is_ok());
+        assert!(check_environments(&rows[..1], &expected).is_err());
+        for index in 0..2 {
+            for invalid in [
+                Value::Null,
+                json!(["en-US"]),
+                json!(["en-US", "en", "zh-CN"]),
+                json!(["en", "en-US"]),
+                json!(["en-US", null]),
+            ] {
+                let mut changed = rows.clone();
+                changed[index]["languages"] = invalid;
+                assert!(check_environments(&changed, &expected).is_err());
+            }
+        }
+    }
 
     #[test]
     #[ignore = "requires Firefox and the packaged process guard; run tests/desktop.mjs"]
