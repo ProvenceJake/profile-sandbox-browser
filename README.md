@@ -4,10 +4,10 @@
 <p align="center">
   <img src="https://img.shields.io/badge/macOS-15%2B-334155?style=flat-square" alt="macOS 15+">
   <img src="https://img.shields.io/badge/Mac-Apple_Silicon-21695E?style=flat-square" alt="Apple Silicon">
-  <a href="https://github.com/ProvenceJake/profile-sandbox-browser/releases/tag/v0.16.0"><img src="https://img.shields.io/badge/prerelease-v0.16.0-526581?style=flat-square" alt="0.16.0 prerelease"></a>
+  <a href="https://github.com/ProvenceJake/profile-sandbox-browser/releases/tag/v0.17.0"><img src="https://img.shields.io/badge/prerelease-v0.17.0-526581?style=flat-square" alt="0.17.0 prerelease"></a>
 </p>
 <p align="center"><strong>English</strong> · <a href="README.zh-CN.md">简体中文</a></p>
-<p align="center"><a href="https://github.com/ProvenceJake/profile-sandbox-browser/releases/download/v0.16.0/Profile-Harbor-0.16.0-mac-arm64.zip"><strong>Download for macOS</strong></a> · <a href="https://github.com/ProvenceJake/profile-sandbox-browser/releases">Releases</a> · <a href="https://github.com/ProvenceJake/profile-sandbox-browser/issues">Report an issue</a></p>
+<p align="center"><a href="https://github.com/ProvenceJake/profile-sandbox-browser/releases/download/v0.17.0/Profile-Harbor-0.17.0-mac-arm64.zip"><strong>Download for macOS</strong></a> · <a href="https://github.com/ProvenceJake/profile-sandbox-browser/releases">Releases</a> · <a href="https://github.com/ProvenceJake/profile-sandbox-browser/issues">Report an issue</a></p>
 
 ---
 
@@ -19,7 +19,7 @@ The manager is built with Rust and Tauri 2. Its local WebView interface is in Si
 
 ## Install
 
-Requires macOS 15 or later on Apple Silicon. Download the ZIP from the [macOS prerelease](https://github.com/ProvenceJake/profile-sandbox-browser/releases/tag/v0.16.0), extract it, and open **Profile Harbor.app**. The current build uses an ad hoc signature. Developer ID signing and Apple notarization are pending.
+Requires macOS 15 or later on Apple Silicon. Download the ZIP from the [macOS prerelease](https://github.com/ProvenceJake/profile-sandbox-browser/releases), extract it, and open **Profile Harbor.app**. The local 0.17.0 prerelease has an ad hoc signature. Publication is pending Developer ID signing and Apple notarization.
 
 ## Use a profile
 
@@ -37,7 +37,7 @@ Firefox uses a fresh data directory inside each Profile Harbor workspace. Existi
 - **Profile data.** Duplicating a profile creates an empty browser workspace with the same node and regional settings. Removed profiles go to the recycle directory. Restore or purge them under Runtime. The manager periodically removes entries that have spent seven days there.
 - **Credentials and diagnostics.** Subscription URLs and node configurations are stored in macOS Keychain. Metadata and resource samples are stored in SQLite in the app’s data directory. Samples are retained for 30 days. The manager supplies inbound credentials to Mihomo over stdin and removes temporary provider files after loading or refresh.
 - **Connections and cleanup.** Each running profile has its own local proxy entry point. The manager closes existing connections when the proxy stops, the route changes, or an exit check fails. The WebView is released when its window closes, and the proxy core shuts down five minutes after the last profile stops. If the manager crashes, native guards stop both the browser and its proxy.
-- **Host resources.** Profiles share the Mac’s system fonts and clock. macOS grants camera and microphone permissions to the Firefox application bundle. Version 0.16.0 uses a Unix socket per profile, verifies the connecting Firefox process tree with a kernel audit token, and authenticates each Mihomo slot separately. [Entry isolation validation](docs/isolation-step1.md). See the [desktop validation notes (Chinese)](docs/desktop-0.9.md) for the network tests and their scope.
+- **Host resources.** Profiles share the Mac’s system fonts and clock. macOS grants camera and microphone permissions to the Firefox application bundle. Version 0.17.0 uses a Unix socket per profile, verifies the connecting Firefox process tree with a kernel audit token, and authenticates each Mihomo slot separately. [Entry isolation validation](docs/isolation-step1.md). See the [desktop validation notes (Chinese)](docs/desktop-0.9.md) for the network tests and their scope.
 
 The Runtime screen lists the managed Firefox network settings. Firefox resolves names through the selected SOCKS route. The manager turns off WebRTC, telemetry uploads, DNS prefetch and speculative connections in each managed profile. Startup blocks if the page reports a WebRTC constructor or omits the check. [Network settings and validation](docs/firefox-network.md)
 
@@ -57,8 +57,10 @@ HARBOR_TEST_ENGINE="$PWD/dist/Profile Harbor.app/Contents/MacOS/mihomo" node tes
 
 [Local isolation test suite and validation scope](docs/isolation-baseline.md)
 
-Version 0.16.0 closes active routes when Mihomo exits. Each running profile rechecks its exit IP within a 60-second budget. Recovery requires the previously verified exit IP and any configured fixed IP to match. [Failure handling and macOS test results](docs/isolation-step2.md)
+Version 0.17.0 closes active routes when Mihomo exits. Each running profile rechecks its exit IP within a 60-second budget. Recovery requires the previously verified exit IP and any configured fixed IP to match. [Failure handling and macOS test results](docs/isolation-step2.md)
 
-For a signed and notarized release, the packaging script accepts `MACOS_SIGN_IDENTITY` for the Developer ID identity and `NOTARY_PROFILE` for the notarytool credentials profile. Build files in `.build/` and packages in `dist/` are excluded from Git.
+For a signed and notarized release, run `scripts/package.sh --notarize`. The script requires `MACOS_SIGN_IDENTITY` for the Developer ID identity and `NOTARY_PROFILE` for the notarytool credentials profile. Build files in `.build/` and packages in `dist/` are excluded from Git.
 
 [Third-party components and data](resources/licenses/Attribution.txt) · [Design plan (Chinese)](docs/plan-v1.md) · [Initial isolation tests (Chinese)](docs/m0.md) · [Desktop validation notes (Chinese)](docs/desktop-0.9.md)
+
+[Release notes](CHANGELOG.md) · [Verified isolation boundaries](docs/isolation-boundaries.md)

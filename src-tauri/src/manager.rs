@@ -160,6 +160,7 @@ impl Manager {
         let firefox = runtime::firefox(&self.store);
         let mut result = json!({
             "profiles": profiles,
+            "appVersion": env!("CARGO_PKG_VERSION"),
             "trash": self.store.records("SELECT id,json_extract(data,'$.name') AS name,deleted FROM profiles WHERE deleted IS NOT NULL ORDER BY deleted DESC")?,
             "nodes": self.store.nodes()?,
             "sources": self.store.sources()?,

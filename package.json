@@ -1,0 +1,9 @@
+{
+  "name": "profile-harbor",
+  "version": "0.17.0",
+  "private": true,
+  "scripts": {
+    "test:isolation": "bash scripts/test-isolation.sh",
+    "package:mac": "bash scripts/package.sh"
+  }
+}

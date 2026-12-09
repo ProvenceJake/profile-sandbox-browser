@@ -1,6 +1,6 @@
 # 本机隔离测试基线
 
-从仓库根目录运行。需要 Apple Silicon Mac、Xcode 命令行工具、Node.js 22+、可用的登录钥匙串、已安装的官方 Firefox，以及已打包或安装的 Profile Harbor。测试使用临时配置、临时数据库和回环模拟节点。若找不到 Cargo，脚本会下载 Rust 工具链和构建依赖，在本次命令退出时清理。
+从仓库根目录运行。需要 Apple Silicon Mac、Xcode 命令行工具、Node.js 22+、可用的登录钥匙串、已安装的官方 Firefox，以及已打包或安装的 Profile Harbor。测试使用临时配置、临时数据库和回环模拟节点。若找不到 Cargo，脚本会下载固定的 Rust 1.100.1 编译器、Cargo 和标准库，分别核对 SHA-256 后才解包，命令退出时清理。
 
 ```sh
 scripts/test-isolation.sh
@@ -43,3 +43,5 @@ scripts/test-isolation.sh --sudo-capture
 ## 第 1 步的本机可行性实测
 
 运行 `python3 tests/firefox-unix-proxy.py`。在 macOS 的官方 Firefox 161.0.1 上，TCP 对照组和权限为 0600 的 Unix 套接字均收到完整的 SOCKS5 握手及测试页 GET。在 Unix 连接上，LOCAL_PEERPID 与本次启动的 Firefox PID 相符。该实验使用临时配置并在本地应答，不连接目的网站。第 0 步时应用的入口仍是 TCP。随后开发版接入了进程身份校验。[最小实验](../tests/firefox-unix-proxy.py)
+
+跨版本安装测试通过发布包摘要校验历史 ZIP，在临时 HOME 中从真实数据库在线备份启动两个版本。各进程必须实际持有副本的 SQLite 数据库和管理器锁。复制时丢弃副本中的待删除钥匙串队列，避免历史管理器执行对本机钥匙串的删除操作。降级后在历史管理器打开该副本期间，测试驱动同一配置的官方 Firefox 访问两个已验证可达的回环地址，要求旧 Unix 入口返回明确的代理连接失败。抓包另行核对外网流量及内核丢包。[历史发布包与验收输出](../CHANGELOG.md)

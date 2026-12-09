@@ -7,7 +7,20 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/.build/target}"
 mkdir -p .build dist
 stage=$(mktemp -d "$PWD/.build/package.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
+case "${1:-}" in
+  --notarize) : "${MACOS_SIGN_IDENTITY:?Developer ID Application identity required}" "${NOTARY_PROFILE:?Keychain notary profile required}" ;;
+  "") ;;
+  *) echo "Usage: $0 [--notarize]" >&2; exit 2 ;;
+esac
 version=$(/usr/bin/plutil -extract version raw src-tauri/tauri.conf.json)
+node - "$version" <<'JS'
+const fs = require("node:fs");
+const expected = process.argv[2];
+const cargo = fs.readFileSync("src-tauri/Cargo.toml", "utf8").match(/^version = "([^"]+)"/m)?.[1];
+const lock = fs.readFileSync("src-tauri/Cargo.lock", "utf8").match(/name = "profile-harbor"\nversion = "([^"]+)"/)?.[1];
+if ([require("./package.json").version, cargo, lock].some(v => v !== expected))
+  throw Error("Release versions do not match");
+JS
 IFS=. read -r major minor patch <<< "$version"
 build_number=$((major * 10000 + minor * 100 + patch))
 core_version=1.19.33
@@ -18,11 +31,13 @@ if [[ ! -f "$core_archive" ]]; then
   mv "$stage/core.gz" "$core_archive"
 fi
 echo "$core_digest  $core_archive" | shasum -a 256 -c -
-cargo build --release --locked --manifest-path src-tauri/Cargo.toml
+CARGO_PROFILE_RELEASE_STRIP=none cargo build --release --locked --manifest-path src-tauri/Cargo.toml
 app="$stage/Profile Harbor.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$stage/AppIcon.iconset"
 cp "$CARGO_TARGET_DIR/release/profile-harbor" "$app/Contents/MacOS/"
 xcrun clang -arch arm64 -mmacosx-version-min=15.0 -Os -Wall -Wextra -Werror native/core-guard.c -o "$app/Contents/MacOS/profile-harbor-guard"
+scripts/audit-release.sh "$app/Contents/MacOS/profile-harbor" "$app/Contents/MacOS/profile-harbor-guard"
+/usr/bin/strip -x "$app/Contents/MacOS/profile-harbor"
 gzip -dc "$core_archive" > "$app/Contents/MacOS/mihomo"
 chmod +x "$app/Contents/MacOS/mihomo"
 cp -R resources/licenses "$app/Contents/Resources/"
@@ -48,14 +63,24 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </dict></plist>
 PLIST
 identity="${MACOS_SIGN_IDENTITY:--}"
-codesign --force --options runtime --sign "$identity" "$app/Contents/MacOS/profile-harbor-guard"
-codesign --force --options runtime --sign "$identity" "$app/Contents/MacOS/mihomo"
-codesign --force --options runtime --sign "$identity" "$app"
+timestamp=(--timestamp=none)
+if [[ "$identity" != "-" ]]; then timestamp=(--timestamp); fi
+if [[ -n "${NOTARY_PROFILE:-}" && "$identity" == "-" ]]; then
+  echo 'A Developer ID identity is required for notarization.' >&2; exit 1
+fi
+codesign --force "${timestamp[@]}" --options runtime --sign "$identity" "$app/Contents/MacOS/profile-harbor-guard"
+codesign --force "${timestamp[@]}" --options runtime --sign "$identity" "$app/Contents/MacOS/mihomo"
+codesign --force "${timestamp[@]}" --options runtime --sign "$identity" "$app"
 codesign --verify --deep --strict "$app"
 if [[ -n "${NOTARY_PROFILE:-}" ]]; then
   ditto -c -k --keepParent "$app" "$stage/notarize.zip"
-  xcrun notarytool submit "$stage/notarize.zip" --keychain-profile "$NOTARY_PROFILE" --wait
+  codesign -dv --verbose=4 "$app" 2>"$stage/signature"
+  grep -q '^Authority=Developer ID Application:' "$stage/signature"
+  xcrun notarytool submit "$stage/notarize.zip" --keychain-profile "$NOTARY_PROFILE" --wait --output-format json > "$stage/notary.json"
+  [[ $(plutil -extract status raw "$stage/notary.json") == Accepted ]]
   xcrun stapler staple "$app"
+  xcrun stapler validate "$app"
+  spctl --assess --type execute "$app"
 fi
 ditto -c -k --keepParent "$app" "$stage/release.zip"
 mv "$stage/release.zip" "dist/Profile-Harbor-$version-mac-arm64.zip"

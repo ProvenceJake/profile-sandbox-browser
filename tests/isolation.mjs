@@ -37,6 +37,11 @@ function report(label, result, detail = "") {
 
 let finishCapture;
 try {
+  const replica = path.join(dir, "db-copy");
+  const copied = await run("/usr/bin/python3", ["tests/migration-copy.py", env.HARBOR_LEGACY_STORE ??
+    path.join(homedir(), "Library/Application Support/dev.provencejake.profileharbor"), replica]);
+  if (copied) env.HARBOR_MIGRATION_COPY = replica;
+  const upgraded = copied && await run("/usr/bin/python3", ["tests/release-paths.py", dir, replica, "upgrade"]);
   const unit = await run("cargo", ["test", "--release", "--locked", "--manifest-path", "src-tauri/Cargo.toml"]);
   finishCapture = await startDnsCapture([host, host.split(".")[0] + ".local"], randomUUID() + ".invalid", process.argv.includes("--sudo-capture"));
   const firefox = ["/Applications", path.join(homedir(), "Applications")]
@@ -47,15 +52,17 @@ try {
   // Exercise the guard in this checkout even when Mihomo comes from an older installed app.
   const bundle=path.join(dir,"bin");
   await mkdir(bundle);
-  const compiled=await run("/usr/bin/xcrun",["clang","-DHARBOR_TEST_AUDIT","-Wall","-Wextra","-Werror","native/core-guard.c","-o",path.join(bundle,"profile-harbor-guard")]);
+  const compiled=await run("/usr/bin/xcrun",["clang","-Wall","-Wextra","-Werror","tests/guard-observer.c","-o",path.join(bundle,"profile-harbor-guard")]);
   if(desktopReady){await symlink(path.resolve(engine),path.join(bundle,"mihomo"));env.HARBOR_TEST_ENGINE=path.join(bundle,"mihomo");}
-  const replica=path.join(dir,"db-copy");
-  const copied=await run("/usr/bin/python3",["tests/migration-copy.py",env.HARBOR_LEGACY_STORE ?? path.join(homedir(),"Library/Application Support/dev.provencejake.profileharbor"),replica]);
-  if(copied) env.HARBOR_MIGRATION_COPY=replica;
   const stop=new AbortController();
   const captures = ["core-crash", "manager-crash", "healthy-firefox"];
   const faults = captures.map(name => watchFault(dir, name, process.argv.includes("--sudo-capture"), stop.signal));
   const desktop = desktopReady && compiled && await run(process.execPath, ["tests/desktop.mjs"]);
+  const downgradeStop = new AbortController();
+  const downgradeCapture = watchFault(dir, "downgrade", process.argv.includes("--sudo-capture"), downgradeStop.signal);
+  const downgraded = desktop && await run("/usr/bin/python3", ["tests/release-paths.py", dir, replica, "downgrade"]);
+  if (!downgraded) downgradeStop.abort();
+  const downgradePackets = await downgradeCapture;
   stop.abort();
   const faultPackets=await Promise.all(faults);
   const capture = await finishCapture();
@@ -69,6 +76,8 @@ try {
   const geo = await evidence("geo");
 
   console.log("\nProfile Harbor · 本机隔离基线");
+  report("两个历史发布包在真实数据库副本上升级", upgraded);
+  report("降级后失效套接字阻断 IPv4 / IPv6，抓包无直连", downgraded && downgradePackets.ok, downgradePackets.detail);
   report("Rust 单元回归", unit);
   report("Firefox / Mihomo 桌面回归", desktop);
   report("本地订阅导入和刷新", subscription ?? (desktopReady && unit ? false : null));
@@ -88,7 +97,8 @@ try {
   report("配置入口仅监听 Unix 套接字", await evidence("listeners"), "lsof，目录 0700，套接字 0600");
   report("Mihomo 全部监听、控制器拒绝及入站凭据检查",await evidence("core-listeners"));
   const migrated=await evidence("migration");
-  report("真实数据库副本升级及旧端口关闭",migrated,migrated ? migrated+" 个旧配置" : "");
+  report("真实数据库副本升级及旧端口关闭", migrated?.profiles > 0,
+    migrated ? `${migrated.profiles} 个配置，${migrated.tcp} 个旧 TCP 入口` : "");
   report("节点离线或拒绝认证时 Firefox 请求失败",await evidence("node-failure"));
   report("会话出口轮换后按期阻断",await evidence("rotation"));
   report("内核重启后出口改变时保持阻断", await evidence("recovery-mismatch"));

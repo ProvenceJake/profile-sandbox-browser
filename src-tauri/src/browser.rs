@@ -442,23 +442,21 @@ mod tests {
             root,
         };
         let mut checked = 0;
+        let mut tcp_ports = 0;
         for p in store.profiles()? {
             let dir = store.root.join("profiles").join(&p.id).join("firefox");
-            let Ok(old) = fs::read_to_string(dir.join("user.js")) else {
-                continue;
+            let old = match fs::read_to_string(dir.join("user.js")) {
+                Ok(prefs) => prefs,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+                Err(e) => return Err(e.into()),
             };
-            let Some(port) = old
-                .lines()
-                .find_map(|s| {
-                    s.strip_prefix("user_pref(\"network.proxy.http_port\", ")?
-                        .strip_suffix(");")?
-                        .parse::<u16>()
-                        .ok()
-                })
-                .filter(|p| *p > 0)
-            else {
-                continue;
-            };
+            let old_port = old.lines().find_map(|s| {
+                s.strip_prefix("user_pref(\"network.proxy.http_port\", ")?
+                    .strip_suffix(");")?
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|port| *port > 0)
+            });
             let gate = Gate::new(&store, &p.id)?;
             preferences(&dir, &p, &gate.path)?;
             let prefs = fs::read_to_string(dir.join("user.js"))?;
@@ -467,19 +465,22 @@ mod tests {
                     && prefs.contains("user_pref(\"network.proxy.http_port\", 0);")
                     && prefs.contains("user_pref(\"network.proxy.ssl_port\", 0);")
             );
-            let listeners = Command::new("/usr/sbin/lsof")
-                .args(["-nP", "-a", &format!("-iTCP:{port}"), "-sTCP:LISTEN"])
-                .output()?;
-            ensure!(
-                listeners.status.code() == Some(1)
-                    && listeners.stdout.is_empty()
-                    && listeners.stderr.is_empty(),
-                "旧端口仍在监听或 lsof 失败"
-            );
+            if let Some(port) = old_port {
+                let listeners = Command::new("/usr/sbin/lsof")
+                    .args(["-nP", "-a", &format!("-iTCP:{port}"), "-sTCP:LISTEN"])
+                    .output()?;
+                ensure!(
+                    listeners.status.code() == Some(1)
+                        && listeners.stdout.is_empty()
+                        && listeners.stderr.is_empty(),
+                    "旧端口仍在监听或 lsof 失败"
+                );
+                tcp_ports += 1;
+            }
             checked += 1;
         }
-        ensure!(checked > 0, "数据库副本缺少旧 TCP 配置");
-        crate::baseline_record("migration", &json!(checked))
+        ensure!(checked > 0, "数据库副本缺少活动配置");
+        crate::baseline_record("migration", &json!({"profiles": checked, "tcp": tcp_ports}))
     }
     #[test]
     fn tab_count_tracks_firefox_recovery_replacements() -> Result<()> {

@@ -421,6 +421,7 @@ function draw() {
     nodes: "节点与订阅",
     history: "运行记录",
     runtime: "运行时",
+    about: "关于",
   };
   const running = state.profiles.filter((p) =>
     ["Running", "Paused"].includes(p.state),
@@ -430,6 +431,7 @@ function draw() {
     nodes: state.sources.length + " 个来源 · " + state.nodes.length + " 个节点",
     history: "",
     runtime: "",
+    about: "",
   };
   $("title").textContent = names[view];
   $("subtitle").textContent = desc[view];
@@ -463,6 +465,7 @@ function draw() {
       nodes: nodesPage,
       history: historyPage,
       runtime: runtimePage,
+      about: () => `<section class="panel"><div class="row"><strong>Profile Harbor</strong><span>版本 ${e(state.appVersion)}</span></div></section>`,
     }[view]();
   }
   document.querySelectorAll(".more").forEach((menu) => { menu.open = expanded.has(menu.dataset.profile); });

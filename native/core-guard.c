@@ -15,20 +15,6 @@ static int same_process(pid_t pid, uint64_t start) {
         && info.ri_proc_start_abstime == start;
 }
 
-#ifdef HARBOR_TEST_AUDIT
-static void trace(pid_t pid, const char *event) {
-    const char *path = getenv("HARBOR_GUARD_TRACE");
-    if (!path) return;
-    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0600);
-    if (fd >= 0) {
-        dprintf(fd, "%d %s\n", pid, event);
-        close(fd);
-    }
-}
-#else
-#define trace(pid, event) ((void)0)
-#endif
-
 int main(int argc, char **argv) {
     if (argc != 3 && argc != 4) return 2;
     pid_t pid = (pid_t)strtol(argv[1], NULL, 10);
@@ -52,19 +38,18 @@ int main(int argc, char **argv) {
     if (argc == 4) {
         struct stat current;
         if (lstat(argv[3], &current) == 0 && current.st_dev == entry.st_dev && current.st_ino == entry.st_ino) {
-            if (unlink(argv[3]) == 0) trace(pid, "entry-unlinked");
+            (void)unlink(argv[3]);
         }
         if (count != 1 || command != 'S') {
             // EOF can occur in the middle of the parent's fd teardown. NOTE_EXIT
             // is the barrier for already established forwarding streams.
             int result;
             do { result = kevent(queue, NULL, 0, &event, 1, NULL); } while (result < 0 && errno == EINTR);
-            if (result == 1 && (event.fflags & NOTE_EXIT)) trace(pid, "manager-exited");
         }
         close(queue);
     }
     if (!same_process(pid, start)) return 0;
-    if (kill(pid, SIGTERM) == 0) trace(pid, "sent-term");
+    (void)kill(pid, SIGTERM);
     for (int i = 0; i < 40; ++i) {
         usleep(25000);
         if (!same_process(pid, start)) return 0;
