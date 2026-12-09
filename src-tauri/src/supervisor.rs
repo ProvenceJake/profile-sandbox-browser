@@ -17,20 +17,37 @@ pub fn usage(pid: i32) -> Option<libc::rusage_info_v0> {
         unsafe { libc::proc_pid_rusage(pid, 0, (&mut u as *mut libc::rusage_info_v0).cast()) };
     (result == 0).then_some(u)
 }
-pub fn guard(exe: &Path, pid: u32) -> Result<Child> {
+pub fn guard(exe: &Path, pid: u32, entry: Option<&Path>) -> Result<Child> {
     let start = usage(pid as i32)
         .context("无法校验子进程身份")?
         .ri_proc_start_abstime;
-    Command::new(exe)
-        .arg(pid.to_string())
-        .arg(start.to_string())
+    use std::io::Read;
+    let mut command = Command::new(exe);
+    command.arg(pid.to_string()).arg(start.to_string());
+    if let Some(entry) = entry {
+        command.arg(entry);
+    }
+    let mut guard = command
         .stdin(Stdio::piped())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .context("无法启动进程守护")
+        .context("无法启动进程守护")?;
+    let mut ready = [0];
+    if guard.stdout.take().unwrap().read_exact(&mut ready).is_err() || ready != [b'R'] {
+        let _ = guard.kill();
+        let _ = guard.wait();
+        anyhow::bail!("进程守护未就绪")
+    }
+    Ok(guard)
 }
-pub fn register(dir: &Path, pid: u32, marker: &str, wake: Sender<()>) -> Result<()> {
+pub fn register(
+    dir: &Path,
+    pid: u32,
+    marker: &str,
+    wake: Sender<()>,
+    dead: Option<tokio::sync::watch::Sender<bool>>,
+) -> Result<()> {
     fs::create_dir_all(dir)?;
     let start = usage(pid as i32)
         .context("无法确认子进程身份")?
@@ -41,7 +58,7 @@ pub fn register(dir: &Path, pid: u32, marker: &str, wake: Sender<()>) -> Result<
     )?;
     let queue = unsafe { libc::kqueue() };
     if queue < 0 {
-        return Ok(());
+        return Err(std::io::Error::last_os_error()).context("无法监控进程退出");
     }
     unsafe {
         libc::fcntl(queue, libc::F_SETFD, libc::FD_CLOEXEC);
@@ -56,14 +73,16 @@ pub fn register(dir: &Path, pid: u32, marker: &str, wake: Sender<()>) -> Result<
     };
     if unsafe { libc::kevent(queue, &ev, 1, std::ptr::null_mut(), 0, std::ptr::null()) } < 0 {
         unsafe { libc::close(queue) };
-        let _ = wake.send(());
-        return Ok(());
+        anyhow::bail!("无法注册进程退出监控");
     }
     thread::spawn(move || {
         let mut out = unsafe { mem::zeroed() };
         unsafe {
             libc::kevent(queue, std::ptr::null(), 0, &mut out, 1, std::ptr::null());
             libc::close(queue);
+        }
+        if let Some(dead) = dead {
+            dead.send_replace(true);
         }
         let _ = wake.send(());
     });

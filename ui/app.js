@@ -403,7 +403,12 @@ function runtimePage() {
     </div></section>
     <section class="settings-section"><h2>出口校验</h2><div class="panel">
       <div class="row"><div>主回显服务<small><code>${e(state.echo)}</code></small></div>${button("settings", "编辑回显地址")}</div>
-    </div><p class="hint">启动和切换节点时会校验出口。主备服务均失败时，此配置文件将断网。</p></section>
+    </div><p class="hint">启动和切换节点时校验出口，运行中每 60 秒内复核一次。出口改变或复核失败时，此配置会断网。</p></section>
+    <section class="settings-section"><h2>Firefox 网络设置</h2><div class="panel">
+      <div class="row"><div>域名解析<small>由所选代理解析。已关闭 Firefox 安全 DNS 和 DNS 预取。</small></div></div>
+      <div class="row"><div>WebRTC<small>启动时检查网页是否能使用 WebRTC。检查失败会阻止出网。</small></div></div>
+      <div class="row"><div>后台连接<small>已关闭遥测数据上传、连通性探测和预测连接。</small></div></div>
+    </div></section>
     ${trashPanel()}`;
 
 }

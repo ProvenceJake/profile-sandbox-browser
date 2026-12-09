@@ -212,35 +212,35 @@ pub fn extract(raw: &str) -> Result<(IpAddr, String)> {
     ensure!(public, "回显未返回公网地址");
     Ok((addr, cc.to_owned()))
 }
-pub fn verify_exit(store: &Store, port: u16) -> Result<(IpAddr, String, String)> {
-    verify_exit_with_proxy(
-        store,
-        reqwest::Proxy::all(format!("http://127.0.0.1:{port}"))?,
-    )
-}
 pub fn verify_exit_with_proxy(
     store: &Store,
     proxy: reqwest::Proxy,
 ) -> Result<(IpAddr, String, String)> {
+    probe_exit(&echo_urls(store), proxy)
+}
+pub fn echo_urls(store: &Store) -> [String; 2] {
+    [
+        store.setting("echo", TRACE),
+        store.setting("fallback", IPIFY),
+    ]
+}
+pub fn probe_exit(urls: &[String; 2], proxy: reqwest::Proxy) -> Result<(IpAddr, String, String)> {
     let client = reqwest::blocking::Client::builder()
         .no_proxy()
         .proxy(proxy)
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(5))
         .build()?;
-    for url in [
-        store.setting("echo", TRACE),
-        store.setting("fallback", IPIFY),
-    ] {
+    for url in urls {
         if url.is_empty() {
             continue;
         }
-        checked_url(&url)?;
-        if let Ok(resp) = client.get(&url).send().and_then(|r| r.error_for_status()) {
+        checked_url(url)?;
+        if let Ok(resp) = client.get(url).send().and_then(|r| r.error_for_status()) {
             let mut body = String::new();
             if resp.take(16384).read_to_string(&mut body).is_ok() {
                 if let Ok((ip, cc)) = extract(&body) {
-                    return Ok((ip, cc, url));
+                    return Ok((ip, cc, url.clone()));
                 }
             }
         }

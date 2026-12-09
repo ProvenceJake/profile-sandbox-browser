@@ -138,14 +138,26 @@ pub fn checked_url(s: &str) -> Result<url::Url> {
 pub fn fetch_source(url: &str) -> Result<String> {
     use std::io::Read;
     let u = checked_url(url)?;
-    let response = reqwest::blocking::Client::builder()
+    let mut client = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
-        .redirect(reqwest::redirect::Policy::none())
+        .redirect(reqwest::redirect::Policy::none());
+    if matches!(u.host_str(), Some("127.0.0.1" | "[::1]" | "localhost")) {
+        client = client.no_proxy();
+    }
+    let response = client
         .build()?
         .get(u)
         .send()
         .and_then(|r| r.error_for_status())
-        .map_err(|_| anyhow!("下载订阅失败，请检查地址或网络"))?;
+        .map_err(|err| {
+            if let Some(status) = err.status() {
+                anyhow!("下载订阅失败（HTTP {}）", status.as_u16())
+            } else if err.is_timeout() {
+                anyhow!("下载订阅超时")
+            } else {
+                anyhow!("订阅连接失败，请检查订阅服务和管理器网络")
+            }
+        })?;
     let mut body = String::new();
     response.take(8_388_609).read_to_string(&mut body)?;
     ensure!(body.len() <= 8_388_608, "订阅超过 8 MB");

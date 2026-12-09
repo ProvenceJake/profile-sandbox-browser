@@ -1,5 +1,5 @@
 use crate::{
-    proxy::Gate,
+    gate::{Gate, LocalRequest},
     store::{atomic, Environment, Profile},
     supervisor,
 };
@@ -9,11 +9,10 @@ use serde_json::{json, Value};
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
-    net::{TcpListener, TcpStream},
     os::{fd::AsRawFd, unix::fs::MetadataExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    thread,
+    sync::mpsc::{Receiver, RecvTimeoutError},
     time::{Duration, Instant},
 };
 
@@ -98,6 +97,10 @@ fn check_request_languages(mut reader: impl BufRead, expected: &[&str]) -> Resul
 
 fn check_environments(rows: &[Value], expected: &[&str]) -> Result<()> {
     ensure!(rows.len() == 2, "Firefox 页面或 Worker 自检结果缺失");
+    ensure!(
+        rows[0]["webRTC"].as_bool() == Some(false),
+        "Firefox 未确认 WebRTC 已关闭，已阻止出网"
+    );
     for (context, row) in ["页面", "Worker"].into_iter().zip(rows) {
         let languages = row["languages"]
             .as_array()
@@ -128,7 +131,7 @@ fn check_environments(rows: &[Value], expected: &[&str]) -> Result<()> {
     Ok(())
 }
 
-fn preferences(dir: &Path, p: &Profile, port: u16) -> Result<()> {
+fn preferences(dir: &Path, p: &Profile, socket: &Path) -> Result<()> {
     fs::create_dir_all(dir)?;
     if let Ok(file) = fs::File::open(dir.join(".parentlock")) {
         let mut lock: libc::flock = unsafe { std::mem::zeroed() };
@@ -142,14 +145,19 @@ fn preferences(dir: &Path, p: &Profile, port: u16) -> Result<()> {
     }
     let geo = json!({"location":{"lat":p.env.lat,"lng":p.env.lng},"accuracy":100.0});
     let settings = json!({
-        "network.proxy.type":1,"network.proxy.http":"127.0.0.1","network.proxy.http_port":port,
-        "network.proxy.ssl":"127.0.0.1","network.proxy.ssl_port":port,
-        "network.proxy.socks":"127.0.0.1","network.proxy.socks_port":port,
+        "network.proxy.type":1,"network.proxy.http":"","network.proxy.http_port":0,"network.proxy.share_proxy_settings":false,
+        "network.proxy.ssl":"","network.proxy.ssl_port":0,
+        "network.proxy.socks":url::Url::from_file_path(socket).map_err(|_| anyhow::anyhow!("Unix 入口路径无效"))?.as_str(),"network.proxy.socks_port":1,
         "network.proxy.socks_version":5,"network.proxy.socks_remote_dns":true,"network.proxy.socks5_remote_dns":true,
         "network.proxy.no_proxies_on":"","network.proxy.allow_hijacking_localhost":true,
         "network.proxy.failover_direct":false,"network.proxy.allow_bypass":false,
         "network.trr.mode":5,"network.dns.disablePrefetch":true,"network.dns.disablePrefetchFromHTTPS":true,
         "network.prefetch-next":false,"network.predictor.enabled":false,"network.http.http3.enable":false,
+        "network.http.speculative-parallel-limit":0,
+        "browser.urlbar.speculativeConnect.enabled":false,
+        "browser.places.speculativeConnect.enabled":false,
+        "datareporting.healthreport.uploadEnabled":false,
+        "datareporting.policy.dataSubmissionEnabled":false,
         "network.captive-portal-service.enabled":false,"network.connectivity-service.enabled":false,
         "media.peerconnection.enabled":false,"browser.startup.homepage":"about:blank",
         "browser.startup.page":0,"browser.shell.checkDefaultBrowser":false,
@@ -195,13 +203,10 @@ impl Browser {
         gate: &Gate,
         guard_exe: &Path,
     ) -> Result<Self> {
-        preferences(dir, p, gate.port)?;
-        // Until Firefox reports its own page and worker settings, its proxy only serves
-        // this one-time local start page. No external traffic can leave through this gate.
-        let listener = TcpListener::bind(("127.0.0.1", 0))?;
-        listener.set_nonblocking(true)?;
-        gate.set(Some(listener.local_addr()?.port()));
-        let url = format!("http://{}.harbor.invalid/", uuid::Uuid::new_v4());
+        preferences(dir, p, &gate.path)?;
+        let host = format!("{}.harbor-probe.invalid", uuid::Uuid::new_v4());
+        let url = format!("http://{host}/");
+        let listener = gate.local(Some(host.clone()));
         let child = spawn(exe, dir, &p.env, &url)?;
         let mut browser = Self {
             child,
@@ -209,12 +214,22 @@ impl Browser {
             tab_cache: TabCount::new(dir),
             env: p.env.clone(),
         };
-        browser.guard = Some(supervisor::guard(guard_exe, browser.child.id())?);
-        browser.await_start(listener, &url, p)?;
+        gate.attach(browser.child.id())?;
+        browser.guard = Some(supervisor::guard(
+            guard_exe,
+            browser.child.id(),
+            Some(&gate.path),
+        )?);
+        browser.await_start(listener, &host, p)?;
         Ok(browser)
     }
 
-    fn await_start(&mut self, listener: TcpListener, url: &str, p: &Profile) -> Result<()> {
+    fn await_start(
+        &mut self,
+        listener: Receiver<LocalRequest>,
+        host: &str,
+        p: &Profile,
+    ) -> Result<()> {
         let label = p
             .name
             .replace('&', "&amp;")
@@ -239,19 +254,30 @@ impl Browser {
         let body = include_str!("ready.html")
             .replace("PROFILE_LABEL", &label)
             .replace("</html>", &(script + "</html>"));
+        #[cfg(test)]
+        let body = if std::env::var_os("HARBOR_BASELINE_DIR").is_some() {
+            // A distinct per-launch beacon. Only the external fixture can acknowledge it.
+            let proof = serde_json::to_string(&p.id)?;
+            let script =
+                include_str!("../../tests/fixtures/session-probe.js").replace("PROFILE_ID", &proof);
+            format!("{body}<script>{script}</script>")
+        } else {
+            body
+        };
         let expected = profile_languages(&p.env.locale);
         let mut served_page = false;
         let deadline = Instant::now() + Duration::from_secs(25);
         while Instant::now() < deadline {
             ensure!(self.child.try_wait()?.is_none(), "Firefox 已提前退出");
-            let (mut conn, _) = match listener.accept() {
-                Ok(pair) => pair,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(15));
-                    continue;
-                }
+            let LocalRequest {
+                stream: mut conn,
+                authority,
+            } = match listener.recv_timeout(Duration::from_millis(50)) {
+                Ok(request) => request,
+                Err(RecvTimeoutError::Timeout) => continue,
                 Err(e) => return Err(e.into()),
             };
+            ensure!(authority == host, "自检主机与配置入口不符");
             conn.set_read_timeout(Some(Duration::from_millis(350)))?;
             conn.set_write_timeout(Some(Duration::from_millis(500)))?;
             let mut reader = BufReader::new((&conn).take(16384));
@@ -262,17 +288,17 @@ impl Browser {
             let mut fields = first.split_whitespace();
             let method = fields.next();
             let target = fields.next().unwrap_or("");
-            if method != Some("GET") || !target.starts_with(url) {
+            if method != Some("GET") || !target.starts_with('/') {
                 let _ = respond(&mut conn, "404 Not Found", "");
                 continue;
             }
-            if target == url {
+            if target == "/" {
                 check_request_languages(reader, &expected)?;
                 respond(&mut conn, "200 OK", &body)?;
                 served_page = true;
                 continue;
             }
-            if let Some(data) = target.strip_prefix(&format!("{url}report?")) {
+            if let Some(data) = target.strip_prefix("/report?") {
                 ensure!(served_page, "Firefox 尚未完成启动页请求校验");
                 check_request_languages(reader, &expected)?;
                 let rows = url::form_urlencoded::parse(data.as_bytes())
@@ -361,14 +387,16 @@ impl TabCount {
     }
 }
 
-fn respond(s: &mut TcpStream, status: &str, body: &str) -> std::io::Result<()> {
+fn respond(s: &mut impl Write, status: &str, body: &str) -> std::io::Result<()> {
     write!(s,"HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",body.len())
 }
 
 impl Drop for Browser {
     fn drop(&mut self) {
         if let Some(mut guard) = self.guard.take() {
-            drop(guard.stdin.take());
+            if let Some(mut pipe) = guard.stdin.take() {
+                let _ = pipe.write_all(b"S");
+            }
             let _ = guard.wait();
         }
         if self.child.try_wait().ok().flatten().is_none() {
@@ -382,6 +410,10 @@ impl Drop for Browser {
 mod tests {
     use super::*;
     use crate::{runtime, store::Store};
+    use std::{
+        net::{TcpListener, TcpStream},
+        thread,
+    };
 
     fn write_session(path: &Path, windows: Value) -> Result<()> {
         let mut data = b"mozLz40\0".to_vec();
@@ -391,6 +423,64 @@ mod tests {
         atomic(path, &data)
     }
 
+    #[test]
+    #[ignore = "requires a read-only snapshot produced by tests/isolation.mjs"]
+    fn desktop_flow_upgrade_copy() -> Result<()> {
+        let Some(root) = std::env::var_os("HARBOR_MIGRATION_COPY") else {
+            ensure!(
+                std::env::var_os("HARBOR_BASELINE_DIR").is_none(),
+                "真实数据库副本缺失"
+            );
+            return Ok(());
+        };
+        let root = PathBuf::from(root);
+        let store = Store {
+            db: rusqlite::Connection::open_with_flags(
+                root.join("harbor.sqlite3"),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )?,
+            root,
+        };
+        let mut checked = 0;
+        for p in store.profiles()? {
+            let dir = store.root.join("profiles").join(&p.id).join("firefox");
+            let Ok(old) = fs::read_to_string(dir.join("user.js")) else {
+                continue;
+            };
+            let Some(port) = old
+                .lines()
+                .find_map(|s| {
+                    s.strip_prefix("user_pref(\"network.proxy.http_port\", ")?
+                        .strip_suffix(");")?
+                        .parse::<u16>()
+                        .ok()
+                })
+                .filter(|p| *p > 0)
+            else {
+                continue;
+            };
+            let gate = Gate::new(&store, &p.id)?;
+            preferences(&dir, &p, &gate.path)?;
+            let prefs = fs::read_to_string(dir.join("user.js"))?;
+            ensure!(
+                prefs.contains(&format!("file://{}", gate.path.display()))
+                    && prefs.contains("user_pref(\"network.proxy.http_port\", 0);")
+                    && prefs.contains("user_pref(\"network.proxy.ssl_port\", 0);")
+            );
+            let listeners = Command::new("/usr/sbin/lsof")
+                .args(["-nP", "-a", &format!("-iTCP:{port}"), "-sTCP:LISTEN"])
+                .output()?;
+            ensure!(
+                listeners.status.code() == Some(1)
+                    && listeners.stdout.is_empty()
+                    && listeners.stderr.is_empty(),
+                "旧端口仍在监听或 lsof 失败"
+            );
+            checked += 1;
+        }
+        ensure!(checked > 0, "数据库副本缺少旧 TCP 配置");
+        crate::baseline_record("migration", &json!(checked))
+    }
     #[test]
     fn tab_count_tracks_firefox_recovery_replacements() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -447,10 +537,15 @@ mod tests {
     fn startup_requires_matching_page_and_worker_languages() {
         let expected = profile_languages("en-US");
         let valid = json!({"language":"en-US", "languages":["en-US","en"],
-            "zone":"UTC", "expectedZone":"UTC","dateLocale":"en-US","numberLocale":"en-US"});
+            "zone":"UTC", "expectedZone":"UTC","dateLocale":"en-US","numberLocale":"en-US","webRTC":false});
         let rows = [valid.clone(), valid];
         assert!(check_environments(&rows, &expected).is_ok());
         assert!(check_environments(&rows[..1], &expected).is_err());
+        for exposed in [Value::Bool(true), Value::Null] {
+            let mut changed = rows.clone();
+            changed[0]["webRTC"] = exposed;
+            assert!(check_environments(&changed, &expected).is_err());
+        }
         for index in 0..2 {
             for invalid in [
                 Value::Null,
@@ -491,13 +586,10 @@ mod tests {
             drop(origin.accept()?);
             origin.set_nonblocking(true)?;
         }
-        let proxy = TcpListener::bind(("127.0.0.1", 0))?;
-        proxy.set_nonblocking(true)?;
-        let gate = Gate::new()?;
-        let proxy_port = proxy.local_addr()?.port();
-        gate.set(Some(proxy_port));
+        let gate = Gate::new(&store, &profile.id)?;
+        let mut proxy = gate.local(None);
         let dir = directory.path().join("firefox");
-        preferences(&dir, &profile, gate.port)?;
+        preferences(&dir, &profile, &gate.path)?;
         let browser_url = format!("http://localhost:{}/", ipv4.local_addr()?.port());
         let binary = runtime::firefox(&store);
         let child = spawn(&binary, &dir, &profile.env, &browser_url)?;
@@ -507,38 +599,43 @@ mod tests {
             tab_cache: TabCount::new(&dir),
             env: profile.env,
         };
+        gate.attach(browser.child.id())?;
         let guard = PathBuf::from(std::env::var("HARBOR_TEST_ENGINE")?)
             .with_file_name("profile-harbor-guard");
-        browser.guard = Some(supervisor::guard(&guard, browser.child.id())?);
-        let body = format!(
-            r#"<!doctype html><script>
-          (async()=>{{
-            document.cookie="session=local; SameSite=Lax";
-            await fetch("/armed");
-            await new Promise(r=>setTimeout(r,350));
-            const blocked=await Promise.all(["http://127.0.0.1:{}","http://[::1]:{}"].map(async host=>{{
-              try {{await fetch(host+"/direct",{{mode:"no-cors",signal:AbortSignal.timeout(2000)}});return false;}}
-              catch {{return true;}}
-            }}));
-            for(let retry=0;retry<80;retry++) {{
-              try {{await fetch("/result?blocked="+blocked.every(Boolean)+"&cookie="+(document.cookie==="session=local"));break;}}
-              catch {{await new Promise(r=>setTimeout(r,150));}}
-            }}
-          }})()
-        </script>"#,
-            ipv4.local_addr()?.port(),
-            ipv6.local_addr()?.port()
-        );
+        browser.guard = Some(supervisor::guard(
+            &guard,
+            browser.child.id(),
+            Some(&gate.path),
+        )?);
+        let stun = std::net::UdpSocket::bind(("127.0.0.1", 0))?;
+        stun.set_read_timeout(Some(Duration::from_secs(1)))?;
+        stun.send_to(b"control", stun.local_addr()?)?;
+        let mut packet = [0u8; 512];
+        let (size, _) = stun.recv_from(&mut packet)?;
+        ensure!(&packet[..size] == b"control", "invalid UDP control");
+        stun.set_nonblocking(true)?;
+        let dns_host = std::env::var("HARBOR_DNS_HOST")
+            .unwrap_or_else(|_| format!("{}.example.com", uuid::Uuid::new_v4()));
+        let mdns_host = format!("{}.local", dns_host.split('.').next().unwrap());
+        let body = include_str!("../../tests/fixtures/isolation.html")
+            .replace("V4_PORT", &ipv4.local_addr()?.port().to_string())
+            .replace("V6_PORT", &ipv6.local_addr()?.port().to_string())
+            .replace("STUN_PORT", &stun.local_addr()?.port().to_string())
+            .replace("MDNS_HOST", &mdns_host)
+            .replace("DNS_HOST", &dns_host);
+        let mut saw_hostname = false;
+        let mut saw_mdns_name = false;
+        let mut saw_report = false;
         let deadline = Instant::now() + Duration::from_secs(25);
         let mut interrupted = false;
         while Instant::now() < deadline {
             ensure!(browser.child.try_wait()?.is_none(), "test browser exited");
-            let (mut conn, _) = match proxy.accept() {
-                Ok(pair) => pair,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(20));
-                    continue;
-                }
+            let LocalRequest {
+                stream: mut conn,
+                authority,
+            } = match proxy.recv_timeout(Duration::from_millis(30)) {
+                Ok(request) => request,
+                Err(RecvTimeoutError::Timeout) => continue,
                 Err(e) => return Err(e.into()),
             };
             conn.set_read_timeout(Some(Duration::from_secs(1)))?;
@@ -549,14 +646,64 @@ mod tests {
             {
                 continue;
             }
-            let url = line.split_whitespace().nth(1).unwrap_or("");
+            let url = format!(
+                "http://{authority}{}",
+                line.split_whitespace().nth(1).unwrap_or("")
+            );
             if url == browser_url {
                 respond(&mut conn, "200 OK", &body)?;
+            } else if url == format!("http://{dns_host}/dns-check") {
+                saw_hostname = true;
+                respond(&mut conn, "200 OK", "")?;
+            } else if url == format!("http://{mdns_host}/dns-check") {
+                saw_mdns_name = true;
+                respond(&mut conn, "200 OK", "")?;
+            } else if let Some(query) = url.strip_prefix(&format!("{browser_url}observed?")) {
+                let params: std::collections::HashMap<_, _> =
+                    url::form_urlencoded::parse(query.as_bytes()).collect();
+                let rows: Vec<Value> =
+                    serde_json::from_str(params.get("rows").context("missing samples")?)?;
+                ensure!(
+                    rows.len() == 2
+                        && rows.iter().all(|r| r["ua"]
+                            .as_str()
+                            .is_some_and(|v| v.contains("Macintosh"))
+                            && r["platform"].as_str().is_some_and(|v| v.starts_with("Mac"))
+                            && r["language"] == browser.env.locale
+                            && r["zone"] == browser.env.zone
+                            && r["cores"].as_u64().is_some_and(|n| n > 0)
+                            && ["fonts", "canvas", "webgl"]
+                                .iter()
+                                .all(|f| r[*f].is_boolean())),
+                    "inconsistent page/worker observation: {rows:?}"
+                );
+                ensure!(
+                    rows[0]["screen"].is_array() && rows[1]["screen"].is_null(),
+                    "unexpected screen API visibility"
+                );
+                crate::baseline_record("observations", &json!(rows))?;
+                ensure!(
+                    saw_hostname && saw_mdns_name,
+                    "proxy did not receive the unresolved hostname"
+                );
+                crate::baseline_record("proxy-dns", &json!(true))?;
+                ensure!(
+                    params.get("rtc").is_some_and(|v| v == "undefined")
+                        && stun
+                            .recv_from(&mut packet)
+                            .is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock),
+                    "WebRTC constructor exposed or local STUN receiver contacted"
+                );
+                crate::baseline_record("rtc", &json!(true))?;
+                saw_report = true;
+                respond(&mut conn, "200 OK", "")?;
+            } else if url.contains("/probe-error?") {
+                bail!("Firefox fixture failed: {url}");
             } else if url == format!("{browser_url}armed") {
                 respond(&mut conn, "200 OK", "")?;
                 drop(conn);
                 thread::sleep(Duration::from_millis(100));
-                gate.set(None);
+                gate.close();
                 thread::sleep(Duration::from_secs(4));
                 for origin in [&ipv4, &ipv6] {
                     ensure!(
@@ -565,13 +712,14 @@ mod tests {
                     );
                 }
                 interrupted = true;
-                gate.set(Some(proxy_port));
+                proxy = gate.local(None);
             } else if url.starts_with(&format!("{browser_url}result?")) {
                 ensure!(
-                    interrupted && url.ends_with("blocked=true&cookie=true"),
+                    interrupted && saw_report && url.ends_with("blocked=true&cookie=true"),
                     "Unexpected Firefox result: {url}"
                 );
                 respond(&mut conn, "200 OK", "")?;
+                crate::baseline_record("disconnect", &json!(true))?;
                 return Ok(());
             } else {
                 let _ = respond(&mut conn, "404 Not Found", "");

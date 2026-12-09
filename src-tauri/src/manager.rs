@@ -1,6 +1,7 @@
 use crate::{
     browser::Browser,
-    proxy::{Core, Gate},
+    gate::Gate,
+    proxy::Core,
     runtime,
     store::{self, Profile, Store},
     supervisor::{self, Sampler},
@@ -30,7 +31,8 @@ pub struct Manager {
     live: HashMap<String, Live>,
     wake: Sender<()>,
     health: Instant,
-    failed: u8,
+    recheck_period: Duration,
+    pub warn: Box<dyn Fn(&str) + Send + Sync>,
     sampled: Instant,
     maintenance: Instant,
     engine: PathBuf,
@@ -55,19 +57,26 @@ impl Manager {
             live: HashMap::new(),
             wake,
             health: Instant::now(),
-            failed: 0,
+            recheck_period: Duration::from_secs(60),
+            warn: Box::new(|_| {}),
             sampled: Instant::now(),
             maintenance: Instant::now(),
             engine,
             phase: Box::new(|_, _| {}),
         })
     }
-    fn track(&self, pid: u32, marker: &Path) -> Result<()> {
+    fn track(
+        &self,
+        pid: u32,
+        marker: &Path,
+        dead: Option<tokio::sync::watch::Sender<bool>>,
+    ) -> Result<()> {
         supervisor::register(
             &self.store.root.join("children"),
             pid,
             &marker.to_string_lossy(),
             self.wake.clone(),
+            dead,
         )
     }
     fn forget(&self, pid: u32) {
@@ -76,10 +85,13 @@ impl Manager {
     fn ensure_core(&mut self) -> Result<()> {
         if self.core.is_none() {
             let core = Core::launch(&self.store, &self.engine)?;
-            self.track(core.child.id(), &self.store.root.join("engine"))?;
+            self.track(
+                core.child.id(),
+                &self.store.root.join("engine"),
+                Some(core.exited.clone()),
+            )?;
             self.core = Some(core);
             self.health = Instant::now();
-            self.failed = 0;
         }
         Ok(())
     }
@@ -92,7 +104,7 @@ impl Manager {
     }
     fn end(&mut self, key: &str, reason: &str) {
         if let Some(l) = self.live.remove(key) {
-            l.gate.set(None);
+            l.gate.close();
             if let Some(c) = self.core.as_mut() {
                 let _ = c.reject(l.slot);
                 c.idle = Instant::now();
@@ -318,7 +330,7 @@ impl Manager {
                 }
                 for k in &keys {
                     if let Some(l) = self.live.get_mut(k) {
-                        l.gate.set(None);
+                        l.gate.close();
                         l.paused = true;
                     }
                 }
@@ -407,7 +419,7 @@ impl Manager {
             runtime::install_geo(&self.store.root)?
         }
         let slot = if let Some(l) = self.live.get_mut(key) {
-            l.gate.set(None);
+            l.gate.close();
             l.paused = true;
             l.slot
         } else {
@@ -419,12 +431,16 @@ impl Manager {
         let c = self.core.as_ref().unwrap();
         c.reject(slot)?;
         c.select(slot, node)?;
-        let port = c.ports[slot];
+        let inbound = c.inbounds[slot].clone();
         let result = (|| -> Result<Value> {
-            let (ip, hint, _url) = runtime::verify_exit(&self.store, port)?;
+            let (ip, hint, _url) = runtime::verify_exit_with_proxy(&self.store, inbound.proxy()?)?;
             ensure!(
                 p.expected_ip.is_none_or(|expected| expected == ip),
                 "实际出口与固定 IP 不一致，已阻止出网"
+            );
+            ensure!(
+                decision != "recover" || p.ip == ip.to_string(),
+                "内核恢复后出口已改变，已阻断"
             );
             let geo = runtime::locate(&self.store, ip);
             let (inferred, country) = if p.auto || decision == "update" {
@@ -491,13 +507,13 @@ impl Manager {
             }
             (self.phase)(key, "正在检查浏览器出口、时区和语言");
             if let Some(l) = self.live.get_mut(key) {
-                l.gate.verify_exit(&self.store, port, ip)?;
+                l.gate.verify_exit(&self.store, &inbound, ip)?;
                 self.store.db.execute(
                     "UPDATE launches SET ip=?,country=? WHERE id=?",
                     params![p.ip, p.country, l.launch],
                 )?;
             } else {
-                let gate = Gate::new()?;
+                let gate = Gate::new(&self.store, key)?;
                 let dir = self.store.root.join("profiles").join(key).join("firefox");
                 let browser = Browser::launch(
                     &exe,
@@ -507,8 +523,8 @@ impl Manager {
                     &self.engine.with_file_name("profile-harbor-guard"),
                 )?;
                 let pid = browser.child.id();
-                self.track(pid, &dir)?;
-                if let Err(error) = gate.verify_exit(&self.store, port, ip) {
+                self.track(pid, &dir, None)?;
+                if let Err(error) = gate.verify_exit(&self.store, &inbound, ip) {
                     drop(browser);
                     self.forget(pid);
                     return Err(error);
@@ -533,7 +549,15 @@ impl Manager {
             }
             self.store.save(&p)?;
             let live = self.live.get_mut(key).context("Firefox 会话已结束")?;
-            live.gate.set(Some(port));
+            live.gate.open_verified(
+                inbound,
+                ip,
+                p.expected_ip,
+                runtime::echo_urls(&self.store),
+                self.core.as_ref().unwrap().exited.subscribe(),
+                self.wake.clone(),
+                self.recheck_period,
+            )?;
             live.paused = false;
             self.store.event(key, "出口与浏览器环境自检通过");
             Ok(json!({"ok":true}))
@@ -583,16 +607,32 @@ impl Manager {
             self.close_core();
             return Ok(true);
         }
-        let dead = c.child.try_wait()?.is_some();
-        if self.health.elapsed() > Duration::from_secs(30) {
+        let dead = *c.exited.borrow() || c.child.try_wait()?.is_some();
+        let unhealthy = if !dead && self.health.elapsed() >= Duration::from_secs(30) {
             self.health = Instant::now();
-            if c.api("GET", "/version", None).is_err() {
-                self.failed += 1
-            } else {
-                self.failed = 0
-            }
+            c.api("GET", "/version", None).is_err()
+        } else {
+            false
+        };
+        let faults = self
+            .live
+            .iter()
+            .filter_map(|(k, l)| {
+                l.gate
+                    .fault()
+                    .filter(|r| !r.starts_with("代理内核退出"))
+                    .map(|r| (k.clone(), r))
+            })
+            .collect::<Vec<_>>();
+        for (k, reason) in faults {
+            let live = self.live.get_mut(&k).unwrap();
+            live.gate.close();
+            live.paused = true;
+            self.record_error(&k, &anyhow!(reason));
+            (self.warn)(reason);
+            changed = true;
         }
-        if dead || self.failed >= 2 {
+        if dead || unhealthy {
             let keys = self
                 .live
                 .iter()
@@ -600,15 +640,17 @@ impl Manager {
                 .map(|(k, _)| k.clone())
                 .collect::<Vec<_>>();
             for l in self.live.values_mut() {
-                l.gate.set(None);
+                l.gate.close();
                 l.paused = true;
             }
+            (self.warn)("代理内核中断，已阻断；恢复前将复核出口");
             self.close_core();
             self.store
                 .event("", "代理内核中断，重新验证运行中的 Profile");
             for k in keys {
                 let p = self.store.profile(&k)?;
-                if let Err(e) = self.transition(&k, &p.node, "", "") {
+                if let Err(e) = self.transition(&k, &p.node, "recover", "") {
+                    (self.warn)("代理恢复复核失败，已阻断");
                     self.end(&k, "代理恢复失败");
                     self.record_error(&k, &e);
                 }
@@ -645,6 +687,354 @@ impl Drop for Manager {
 mod tests {
     use super::*;
     use std::sync::mpsc;
+    fn check_entry_isolation(m: &Manager, k: &str, receipts: &Path) -> Result<()> {
+        let live = &m.live[k];
+        let core = m.core.as_ref().unwrap();
+        let proof = receipts.join(format!("proof-{k}"));
+        let expect_firefox = || -> Result<()> {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while !proof.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            ensure!(
+                fs::read_to_string(&proof).context("Firefox 未经放行入口到达模拟节点")?
+                    == "local-0"
+            );
+            Ok(())
+        };
+        expect_firefox()?;
+        let pid = live
+            .gate
+            .last_peer
+            .load(std::sync::atomic::Ordering::Relaxed);
+        ensure!(pid > 0);
+        crate::baseline_record(
+            "peer",
+            &json!(if pid as u32 == live.browser.child.id() {
+                "Firefox 主进程"
+            } else {
+                "Firefox 子进程"
+            }),
+        )?;
+        let inbound = &core.inbounds[live.slot];
+        let response = std::process::Command::new("/usr/bin/curl")
+            .args([
+                "-q",
+                "--silent",
+                "--output",
+                "/dev/null",
+                "--write-out",
+                "%{http_code}",
+                "--max-time",
+                "5",
+                "--noproxy",
+                "",
+                "--proxy",
+                &format!("http://127.0.0.1:{}", inbound.port),
+                "http://gate.harbor-probe.invalid/echo",
+            ])
+            .output()?;
+        ensure!(
+            response.status.success() && response.stdout == b"407",
+            "Mihomo 未返回 HTTP 407"
+        );
+        let mut raw = std::net::TcpStream::connect(("127.0.0.1", inbound.port))?;
+        raw.set_read_timeout(Some(Duration::from_secs(2)))?;
+        std::io::Write::write_all(&mut raw, &[5, 1, 0])?;
+        let mut reply = [0; 2];
+        std::io::Read::read_exact(&mut raw, &mut reply)?;
+        if reply == [5, 2] {
+            // Mihomo requests password auth even if the client offered only no-auth.
+            std::io::Write::write_all(&mut raw, &[1, 1, b'x', 1, b'x'])?;
+            std::io::Read::read_exact(&mut raw, &mut reply)?;
+            ensure!(
+                reply[0] == 1 && reply[1] != 0,
+                "Mihomo 接受错误 SOCKS5 凭据"
+            );
+        } else {
+            ensure!(reply == [5, 255], "Mihomo 接受未认证 SOCKS5");
+        }
+        crate::baseline_record("inbound", &json!(true))?;
+        let mut forged = std::process::Command::new("/usr/bin/python3")
+            .args([
+                "-c",
+                r#"
+import socket,sys
+with socket.socket(socket.AF_UNIX) as s:
+    s.settimeout(2)
+    s.connect(sys.argv[1])
+    try:
+        s.sendall(bytes([5,1,0]))
+        if s.recv(2): sys.exit(1)
+    except (BrokenPipeError, ConnectionResetError): pass
+"#,
+            ])
+            .arg(&live.gate.path)
+            .spawn()?;
+        let pid = forged.id();
+        ensure!(
+            forged.wait()?.success(),
+            "外部进程完成了 SOCKS5 协商或未实际连接"
+        );
+        let count = || -> Result<i64> {
+            Ok(m.store.db.query_row(
+                "SELECT COUNT(*) FROM events WHERE profile=? AND detail LIKE ?",
+                rusqlite::params![k, format!("Unix 代理拒绝%PID {pid}")],
+                |r| r.get(0),
+            )?)
+        };
+        for _ in 0..40 {
+            if count()? > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        ensure!(count()? > 0, "拒绝事件缺失");
+        fs::remove_file(&proof)?;
+        expect_firefox()?;
+        crate::baseline_record("borrow", &json!(true))?;
+        use std::os::unix::fs::PermissionsExt;
+        ensure!(fs::metadata(&live.gate.path)?.permissions().mode() & 0o777 == 0o600);
+        ensure!(
+            fs::metadata(live.gate.path.parent().unwrap())?
+                .permissions()
+                .mode()
+                & 0o777
+                == 0o700
+        );
+        let pid = std::process::id().to_string();
+        let unix = std::process::Command::new("/usr/sbin/lsof")
+            .args(["-nP", "-a", "-p", &pid, "-U", "-Fn"])
+            .output()?;
+        ensure!(
+            unix.status.success()
+                && String::from_utf8_lossy(&unix.stdout).contains(live.gate.path.to_str().unwrap()),
+            "lsof 未找到 Unix 入口"
+        );
+        let tcp = std::process::Command::new("/usr/sbin/lsof")
+            .args(["-nP", "-a", "-p", &pid, "-iTCP", "-sTCP:LISTEN", "-Fn"])
+            .output()?;
+        ensure!(
+            tcp.status.code() == Some(1) && tcp.stdout.is_empty() && tcp.stderr.is_empty(),
+            "管理器持有 TCP 监听或 lsof 失败"
+        );
+        crate::baseline_record("listeners", &json!(true))?;
+        Ok(())
+    }
+    fn now_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    }
+    fn observations(key: &str) -> Result<Vec<Value>> {
+        let file =
+            PathBuf::from(std::env::var("HARBOR_BASELINE_DIR")?).join(format!("proof-{key}.jsonl"));
+        let text = match fs::read_to_string(file) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+            Err(e) => return Err(e.into()),
+        };
+        Ok(text
+            .split_inclusive('\n')
+            .filter(|s| s.ends_with('\n'))
+            .map(serde_json::from_str)
+            .collect::<std::result::Result<_, _>>()?)
+    }
+    fn expect_browser(key: &str, after: u64) -> Result<Value> {
+        let until = Instant::now() + Duration::from_secs(6);
+        loop {
+            if let Some(row) = observations(key)?
+                .into_iter()
+                .find(|r| r["at"].as_u64().unwrap() > after)
+            {
+                return Ok(row);
+            }
+            ensure!(Instant::now() < until, "Firefox 未抵达测试节点");
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    }
+    fn expect_failed_probes(key: &str, start: u64, end: u64) -> Result<()> {
+        let until = Instant::now() + Duration::from_secs(6);
+        loop {
+            if observations(key)?.iter().any(|r| {
+                r["at"].as_u64().unwrap() >= end
+                    && r["failed"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|v| v.as_u64().is_some_and(|t| t >= start && t < end))
+            }) {
+                return Ok(());
+            }
+            ensure!(Instant::now() < until, "Firefox 未报告故障窗口内失败的请求");
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+    fn descendants(pid: u32) -> Vec<u32> {
+        let mut list = vec![pid];
+        let mut i = 0;
+        while i < list.len() {
+            let mut kids = [0i32; 256];
+            let n = unsafe {
+                libc::proc_listchildpids(
+                    list[i] as i32,
+                    kids.as_mut_ptr().cast(),
+                    std::mem::size_of_val(&kids) as i32,
+                )
+            };
+            if n > 0 {
+                list.extend(
+                    kids[..(n as usize).min(kids.len())]
+                        .iter()
+                        .filter(|p| **p > 0)
+                        .map(|p| *p as u32),
+                );
+            }
+            i += 1;
+        }
+        list
+    }
+    fn arm_capture(name: &str, pids: &[u32]) -> Result<()> {
+        crate::baseline_record(&format!("arm-{name}"), &json!(pids))?;
+        let armed =
+            PathBuf::from(std::env::var("HARBOR_BASELINE_DIR")?).join(format!("armed-{name}"));
+        let until = Instant::now() + Duration::from_secs(10);
+        while !armed.exists() {
+            ensure!(Instant::now() < until, "故障抓包器未响应");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        Ok(())
+    }
+    fn fault_mode(mode: &str) -> Result<u64> {
+        let url = url::Url::parse(&std::env::var("HARBOR_TEST_SUB")?)?.join(mode)?;
+        Ok(reqwest::blocking::Client::builder()
+            .no_proxy()
+            .build()?
+            .post(url)
+            .send()?
+            .error_for_status()?
+            .text()?
+            .parse()?)
+    }
+    #[test]
+    #[ignore = "requires local proxy and browser fixtures"]
+    fn desktop_flow_session_faults() -> Result<()> {
+        if std::env::var_os("HARBOR_BASELINE_DIR").is_none() {
+            return Ok(());
+        }
+        let temp = tempfile::tempdir()?;
+        let (tx, _) = mpsc::channel();
+        let mut m = Manager::new(
+            Store::open(temp.path().to_owned())?,
+            tx,
+            std::env::var("HARBOR_TEST_ENGINE")?.into(),
+        )?;
+        let source = store::id();
+        let result = (|| -> Result<()> {
+            m.act("source",json!({"id":source,"name":"Failure fixture","url":std::env::var("HARBOR_TEST_SUB")?}))?;
+            let ports = std::env::var("HARBOR_TEST_PORTS")?;
+            m.act("settings",json!({"echo":format!("http://localhost:{}/trace",ports.split(',').next().unwrap()),"fallback":""}))?;
+            let node = m.store.nodes()?[0]["id"].clone();
+            m.act("save",json!({"name":"Fault checks","node":node,"auto":false,"env":{"zone":"UTC","locale":"en-US","lat":0,"lng":0}}))?;
+            let key = m.store.profiles()?[0].id.clone();
+            m.act("start", json!({"id":key}))?;
+            expect_browser(&key, now_ms())?;
+            m.core.as_ref().unwrap().audit_listeners(&m.store)?;
+            // Capture the browser independently of the proxy while the verified route is open.
+            let browser_pids = descendants(m.live[&key].browser.child.id());
+            arm_capture("healthy-firefox", &browser_pids)?;
+            let start = now_ms();
+            expect_browser(&key, start)?;
+            std::thread::sleep(Duration::from_secs(4));
+            expect_browser(&key, now_ms())?;
+            crate::baseline_record("done-healthy-firefox", &json!(true))?;
+            for mode in ["auth", "down"] {
+                let previous = fault_mode(mode)?;
+                let start = now_ms() + 200;
+                std::thread::sleep(Duration::from_millis(3400));
+                let end = now_ms();
+                let count = fault_mode("normal")?;
+                if mode == "auth" {
+                    ensure!(count > previous, "节点未实际质询认证");
+                }
+                expect_failed_probes(&key, start, end)?;
+                ensure!(
+                    !observations(&key)?
+                        .iter()
+                        .any(|r| r["at"].as_u64().is_some_and(|t| t >= start && t < end)),
+                    "其他节点或测试节点接到请求"
+                );
+            }
+            crate::baseline_record("node-failure", &json!(true))?;
+            let mut processes = descendants(m.live[&key].browser.child.id());
+            processes.push(m.core.as_ref().unwrap().child.id());
+            arm_capture("core-crash", &processes)?;
+            let start = now_ms();
+            m.core.as_mut().unwrap().child.kill()?;
+            m.core.as_mut().unwrap().child.wait()?;
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while m.live[&key].gate.fault().is_none() {
+                ensure!(Instant::now() < deadline, "内核退出事件未独立阻断入口");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_millis(2800));
+            let end = now_ms();
+            ensure!(!observations(&key)?
+                .iter()
+                .any(|r| r["at"].as_u64().is_some_and(|t| t > start && t < end)));
+            crate::baseline_record("done-core-crash", &json!(true))?;
+            m.tick()?;
+            expect_failed_probes(&key, start, end)?;
+            crate::baseline_record(
+                "core-crash",
+                &json!({"start":start,"end":end,"pids":processes}),
+            )?;
+            // Shorten only the test interval; exercise the production monitor and real echo service.
+            m.recheck_period = Duration::from_secs(3);
+            m.act("switch", json!({"id":key,"node":node}))?;
+            let changed = Instant::now();
+            fault_mode("rotate")?;
+            while m.live[&key].gate.fault().is_none() {
+                ensure!(
+                    changed.elapsed() < Duration::from_secs(3),
+                    "出口变化未按时阻断"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            m.tick()?;
+            ensure!(m.live[&key].paused && m.store.profile(&key)?.error.contains("出口"));
+            let blocked = now_ms() + 100;
+            std::thread::sleep(Duration::from_millis(550));
+            ensure!(!observations(&key)?
+                .iter()
+                .any(|r| r["at"].as_u64().unwrap() >= blocked));
+            crate::baseline_record("rotation", &json!(true))?;
+
+            // Recovery must also reject a changed exit when the profile has no fixed IP.
+            fault_mode("normal")?;
+            m.recheck_period = Duration::from_secs(60);
+            m.act("switch", json!({"id":key,"node":node}))?;
+            expect_browser(&key, now_ms())?;
+            let verified_ip = m.store.profile(&key)?.ip;
+            m.core.as_mut().unwrap().child.kill()?;
+            m.core.as_mut().unwrap().child.wait()?;
+            let offline = now_ms();
+            fault_mode("rotate")?;
+            m.tick()?;
+            let profile = m.store.profile(&key)?;
+            ensure!(profile.error.contains("内核恢复后出口已改变"));
+            ensure!(profile.ip == verified_ip && !m.live.contains_key(&key));
+            ensure!(!observations(&key)?
+                .iter()
+                .any(|r| r["at"].as_u64().unwrap() > offline));
+            crate::baseline_record("recovery-mismatch", &json!(true))
+        })();
+        m.shutdown();
+        fault_mode("normal")?;
+        m.store.remove_source(&source)?;
+        result
+    }
     #[test]
     #[ignore = "requires macOS Firefox, Keychain, local fixture nodes and bundled Mihomo; run tests/desktop.mjs"]
     fn desktop_flow() -> Result<()> {
@@ -670,6 +1060,7 @@ mod tests {
             let first = m.store.nodes()?;
             m.act("refresh", json!({"id":source}))?;
             assert_eq!(first, m.store.nodes()?);
+            crate::baseline_record("subscription", &json!(true))?;
             let nodes = m.store.nodes()?;
             let node = |i: usize| nodes[i]["id"].as_str().unwrap();
             let mut ids = vec![];
@@ -693,9 +1084,17 @@ mod tests {
                 }
                 m.act("start", json!({"id":id}))?;
                 assert!(m.live.contains_key(&id));
+                if i == 0 {
+                    let profile = m.store.profile(&id)?;
+                    assert_eq!(profile.ip, "9.9.9.1");
+                    crate::baseline_record("launch", &json!(true))?;
+                }
                 ids.push(id);
             }
             let k = &ids[0];
+            if let Some(receipts) = std::env::var_os("HARBOR_BASELINE_DIR") {
+                check_entry_isolation(&m, k, Path::new(&receipts))?;
+            }
             m.act("clone", json!({"id":k}))?;
             let sixth = m.store.profiles()?.last().unwrap().id.clone();
             assert!(m.act("start", json!({"id":sixth})).is_err());
@@ -726,10 +1125,7 @@ mod tests {
             assert_eq!(direct, "reachable direct IPv6 origin");
             let browser_proxy = reqwest::blocking::Client::builder()
                 .no_proxy()
-                .proxy(reqwest::Proxy::all(format!(
-                    "http://127.0.0.1:{}",
-                    m.live[k].gate.port
-                ))?)
+                .proxy(m.core.as_ref().unwrap().inbounds[m.live[k].slot].proxy()?)
                 .timeout(Duration::from_secs(2))
                 .build()?;
             assert!(browser_proxy
@@ -768,6 +1164,25 @@ mod tests {
                     .len()
                     >= 5
             );
+            if let Some(database) = std::env::var_os("HARBOR_TEST_CITY") {
+                std::os::unix::fs::symlink(database, temp.path().join("runtime/city.mmdb"))?;
+                m.act(
+                    "save",
+                    json!({"name":"NY fixture","node":node(3),"auto":true}),
+                )?;
+                let id = m.store.profiles()?.last().unwrap().id.clone();
+                m.act("start", json!({"id":id}))?;
+                let profile = m.store.profile(&id)?;
+                assert_eq!(
+                    (profile.ip.as_str(), profile.country.as_str()),
+                    ("128.59.1.1", "US")
+                );
+                assert_eq!(
+                    (profile.env.locale.as_str(), profile.env.zone.as_str()),
+                    ("en-US", "America/New_York")
+                );
+                crate::baseline_record("geo", &json!(true))?;
+            }
             Ok(())
         })();
         m.shutdown();
@@ -790,6 +1205,10 @@ mod tests {
             m.core.as_ref().unwrap().child.id(),
             m.live[&p.id].browser.child.id(),
         ];
+        store::atomic(
+            &root.join("entry"),
+            m.live[&p.id].gate.path.as_os_str().as_encoded_bytes(),
+        )?;
         store::atomic(&root.join("ready.json"), &serde_json::to_vec(&pids)?)?;
         std::thread::sleep(Duration::from_secs(60));
         bail!("fixture timed out")
@@ -829,6 +1248,7 @@ mod tests {
                     "--ignored",
                 ])
                 .env("HARBOR_CRASH_ROOT", root)
+                .env("HARBOR_GUARD_TRACE", root.join("guard.trace"))
                 .stdout(Stdio::null())
                 .spawn()?;
             let deadline = Instant::now() + Duration::from_secs(25);
@@ -844,10 +1264,44 @@ mod tests {
                 thread::sleep(Duration::from_millis(50));
             }
             let pids: Vec<i32> = serde_json::from_slice(&fs::read(root.join("ready.json"))?)?;
+            let key = m.store.profiles()?[0].id.clone();
+            if std::env::var_os("HARBOR_BASELINE_DIR").is_some() {
+                expect_browser(&key, now_ms())?;
+            }
+            let mut processes = descendants(pids[1] as u32);
+            processes.push(pids[0] as u32);
+            if std::env::var_os("HARBOR_BASELINE_DIR").is_some() {
+                arm_capture("manager-crash", &processes)?;
+            }
+            let start = now_ms();
             child.kill()?;
             child.wait()?;
             for _ in 0..100 {
                 if pids.iter().all(|p| supervisor::usage(*p).is_none()) {
+                    if std::env::var_os("HARBOR_BASELINE_DIR").is_some() {
+                        let events = fs::read_to_string(root.join("guard.trace"))?;
+                        let expected = format!(
+                            "{} entry-unlinked\n{} manager-exited\n{} sent-term",
+                            pids[1], pids[1], pids[1]
+                        );
+                        let firefox = events
+                            .lines()
+                            .filter(|l| l.starts_with(&format!("{} ", pids[1])))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        ensure!(firefox == expected, "守护顺序异常: {firefox}");
+                        ensure!(!Path::new(&fs::read_to_string(root.join("entry"))?).exists());
+                        let end = now_ms();
+                        std::thread::sleep(Duration::from_millis(200));
+                        ensure!(!observations(&key)?
+                            .iter()
+                            .any(|r| r["at"].as_u64().unwrap() > start));
+                        crate::baseline_record("done-manager-crash", &json!(true))?;
+                        crate::baseline_record(
+                            "manager-crash",
+                            &json!({"start":start,"end":end,"pids":processes}),
+                        )?;
+                    }
                     return Ok(());
                 }
                 thread::sleep(Duration::from_millis(50));

@@ -1,0 +1,66 @@
+<!doctype html>
+<meta charset="utf-8">
+<script>
+async function observe() {
+  // Record interface availability, without extracting font names or pixel identifiers.
+  const canvas = typeof OffscreenCanvas === "function" ? new OffscreenCanvas(2, 2) : null;
+  return {
+    screen: typeof screen === "undefined" ? null : [screen.width, screen.height],
+    fonts: typeof globalThis.fonts !== "undefined" || typeof globalThis.document?.fonts !== "undefined",
+    canvas: Boolean(canvas?.getContext("2d")),
+    webgl: typeof WebGLRenderingContext !== "undefined",
+    cores: navigator.hardwareConcurrency,
+    language: navigator.language,
+    zone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+    platform: navigator.platform,
+    ua: navigator.userAgent
+  };
+}
+
+(async () => {
+  const source = 'onmessage = async () => postMessage(await (' + observe.toString() + ')())';
+  const url = URL.createObjectURL(new Blob([source], {type: 'text/javascript'}));
+  const worker = new Worker(url);
+  let peer;
+  try {
+    const received = new Promise((resolve, reject) => {
+      worker.onmessage = e => resolve(e.data);
+      worker.onerror = reject;
+    });
+    worker.postMessage(null);
+    const rows = [await observe(), await received];
+    const rtc = typeof RTCPeerConnection;
+    if (rtc === "function") {
+      peer = new RTCPeerConnection({iceServers: [{urls: "stun:127.0.0.1:STUN_PORT"}]});
+      peer.createDataChannel("test");
+      await peer.setLocalDescription(await peer.createOffer());
+    }
+    for (const name of ["DNS_HOST", "MDNS_HOST"]) {
+      await fetch("http://" + name + "/dns-check", {mode: "no-cors", signal: AbortSignal.timeout(3000)});
+    }
+    await new Promise(resolve => setTimeout(resolve, 1000));
+    await fetch("/observed?" + new URLSearchParams({rows: JSON.stringify(rows), rtc}));
+    document.cookie = "session=local; SameSite=Lax";
+    await fetch("/armed");
+    await new Promise(r => setTimeout(r, 350));
+    const blocked = await Promise.all(["http://127.0.0.1:V4_PORT", "http://[::1]:V6_PORT"].map(async host => {
+      try {
+        await fetch(host + "/direct", {mode: "no-cors", signal: AbortSignal.timeout(2000)});
+        return false;
+      } catch { return true; }
+    }));
+    for (let retry = 0; retry < 80; retry++) {
+      try {
+        await fetch("/result?blocked=" + blocked.every(Boolean) + "&cookie=" + (document.cookie === "session=local"));
+        break;
+      } catch { await new Promise(r => setTimeout(r, 150)); }
+    }
+  } catch (error) {
+    await fetch("/probe-error?" + encodeURIComponent(error.name));
+  } finally {
+    peer?.close();
+    worker.terminate();
+    URL.revokeObjectURL(url);
+  }
+})();
+</script>

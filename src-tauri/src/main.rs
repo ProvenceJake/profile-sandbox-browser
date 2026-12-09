@@ -1,5 +1,18 @@
+#[cfg(test)]
+fn baseline_record(name: &str, value: &serde_json::Value) -> anyhow::Result<()> {
+    if let Some(dir) = std::env::var_os("HARBOR_BASELINE_DIR") {
+        store::atomic(
+            &std::path::Path::new(&dir).join(name),
+            &serde_json::to_vec(value)?,
+        )?;
+    }
+    Ok(())
+}
+
 mod browser;
+mod gate;
 mod manager;
+mod peer;
 mod proxy;
 mod runtime;
 mod store;
@@ -137,6 +150,14 @@ fn main() {
             state.lock().unwrap().phase = Box::new(move |_, message| {
                 let _ = phase_handle.emit("harbor-phase", message);
             });
+            let warning_handle = app.handle().clone();
+            state.lock().unwrap().warn = Box::new(move |message| {
+                if let Some(tray) = warning_handle.tray_by_id("harbor") {
+                    let _ = tray.set_title(Some("网络告警"));
+                    let _ = tray.set_tooltip(Some(format!("Profile Harbor · 最近告警：{message}")));
+                }
+                let _ = warning_handle.emit("harbor-updated", ());
+            });
             app.manage(Downloads(Mutex::new(())));
             app.manage(state.clone());
             let handle = app.handle().clone();
@@ -154,7 +175,7 @@ fn main() {
             let quit =
                 MenuItem::with_id(app, "quit", "停止所有 Profile 并退出", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&open, &quit])?;
-            TrayIconBuilder::new()
+            TrayIconBuilder::with_id("harbor")
                 .icon(tauri::include_image!("icons/tray.png"))
                 .icon_as_template(true)
                 .tooltip("Profile Harbor")

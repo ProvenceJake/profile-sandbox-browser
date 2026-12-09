@@ -7,6 +7,7 @@
       languages: Array.from(navigator.languages),
       dateLocale: date.locale,
       numberLocale: Intl.NumberFormat().resolvedOptions().locale,
+      webRTC: typeof RTCPeerConnection !== 'undefined' || typeof mozRTCPeerConnection !== 'undefined',
     };
   }
   const source = 'postMessage((' + readEnvironment.toString() + ')())';

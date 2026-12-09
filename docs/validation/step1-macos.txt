@@ -1,0 +1,79 @@
+    Finished `release` profile [optimized] target(s) in 0.43s
+     Running unittests src/main.rs (.build/step1/target/release/build/profile-harbor/73cbf95237c76bd5/out/profile_harbor-73cbf95237c76bd5)
+
+running 11 tests
+test browser::tests::desktop_flow_firefox_disconnect ... ignored, requires Firefox and the packaged process guard; run tests/desktop.mjs
+test manager::tests::desktop_flow ... ignored, requires macOS Firefox, Keychain, local fixture nodes and bundled Mihomo; run tests/desktop.mjs
+test manager::tests::desktop_flow_crash ... ignored, requires the local desktop fixtures
+test manager::tests::sacrificial_manager ... ignored, invoked as an isolated child by desktop_flow_crash
+test runtime::tests::signed_install_image ... ignored, requires the pinned Firefox DMG
+test browser::tests::startup_request_must_match_the_complete_language_order ... ok
+test browser::tests::startup_requires_matching_page_and_worker_languages ... ok
+test gate::tests::socket_path_reserves_space_for_nul ... ok
+test browser::tests::tab_count_tracks_firefox_recovery_replacements ... ok
+test gate::tests::browser_stays_offline_during_exit_check ... ok
+test store::tests::profile_history_filters_before_applying_the_row_limit ... ok
+
+test result: ok. 6 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+    Finished `release` profile [optimized] target(s) in 0.12s
+     Running unittests src/main.rs (.build/step1/target/release/build/profile-harbor/73cbf95237c76bd5/out/profile_harbor-73cbf95237c76bd5)
+
+running 3 tests
+test browser::tests::desktop_flow_firefox_disconnect ... ok
+test manager::tests::desktop_flow ... ok
+test manager::tests::desktop_flow_crash ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 21.72s
+
+
+Profile Harbor · 本机隔离基线
+[通过] Rust 单元回归
+[通过] Firefox / Mihomo 桌面回归
+[通过] 本地订阅导入和刷新
+[通过] 出口 IP（本地节点回显及入口复核）
+[通过] IPv4 入口断开后无直连
+[通过] IPv6 入口断开后无直连
+[通过] Accept-Language — Firefox 启动自检
+[通过] 语言列表 — Firefox 启动自检
+[通过] 时区 — Firefox 启动自检
+[通过] 日期格式区域 — Firefox 启动自检
+[通过] 数字格式区域 — Firefox 启动自检
+[通过] 代理收到未解析域名
+[通过] 系统 DNS / mDNS 未观察到测试域名
+[通过] WebRTC API 已禁用且本机 STUN 监听器未收到数据
+[通过] 内核 audit token 校验 — Firefox 主进程
+[通过] 独立进程被配置入口拒绝并写入运行记录 — Firefox 同期经所选节点取回页面
+[通过] 独立进程直连 Mihomo 被拒绝 — HTTP 和 SOCKS5
+[通过] 配置入口仅监听 Unix 套接字 — lsof，目录 0700，套接字 0600
+[通过] 页面和 Worker 隐私接口采样
+{
+  "page": {
+    "canvas": true,
+    "cores": 14,
+    "fonts": true,
+    "language": "en-US",
+    "platform": "MacIntel",
+    "screen": [
+      1366,
+      768
+    ],
+    "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:161.0) Gecko/20100101 Firefox/161.0",
+    "webgl": true,
+    "zone": "UTC"
+  },
+  "worker": {
+    "canvas": true,
+    "cores": 14,
+    "fonts": true,
+    "language": "en-US",
+    "platform": "MacIntel",
+    "screen": null,
+    "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:161.0) Gecko/20100101 Firefox/161.0",
+    "webgl": true,
+    "zone": "UTC"
+  }
+}
+[通过] 页面和 Worker 的 UA / 平台与 macOS 一致
+[通过] 城市库时区与纽约测试地址一致 — 128.59.1.1
+[通过] 配置语言与美国测试节点及页面自检一致 — en-US
