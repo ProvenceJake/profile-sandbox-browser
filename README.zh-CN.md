@@ -4,10 +4,10 @@
 <p align="center">
   <img src="https://img.shields.io/badge/macOS-15%2B-334155?style=flat-square" alt="macOS 15+">
   <img src="https://img.shields.io/badge/Mac-Apple_Silicon-21695E?style=flat-square" alt="Apple Silicon">
-  <a href="https://github.com/ProvenceJake/profile-sandbox-browser/releases/tag/v0.14.1"><img src="https://img.shields.io/badge/prerelease-v0.14.1-526581?style=flat-square" alt="0.14.1 预发布版"></a>
+  <a href="https://github.com/ProvenceJake/profile-sandbox-browser/releases/tag/v0.15.0"><img src="https://img.shields.io/badge/prerelease-v0.15.0-526581?style=flat-square" alt="0.15.0 预发布版"></a>
 </p>
 <p align="center"><a href="README.md">English</a> · <strong>简体中文</strong></p>
-<p align="center"><a href="https://github.com/ProvenceJake/profile-sandbox-browser/releases/download/v0.14.1/Profile-Harbor-0.14.1-mac-arm64.zip"><strong>下载 macOS 版</strong></a> · <a href="https://github.com/ProvenceJake/profile-sandbox-browser/releases">版本记录</a> · <a href="https://github.com/ProvenceJake/profile-sandbox-browser/issues">反馈问题</a></p>
+<p align="center"><a href="https://github.com/ProvenceJake/profile-sandbox-browser/releases/download/v0.15.0/Profile-Harbor-0.15.0-mac-arm64.zip"><strong>下载 macOS 版</strong></a> · <a href="https://github.com/ProvenceJake/profile-sandbox-browser/releases">版本记录</a> · <a href="https://github.com/ProvenceJake/profile-sandbox-browser/issues">反馈问题</a></p>
 
 ---
 
@@ -17,13 +17,13 @@
 
 ## 安装与开始使用
 
-从 [macOS 预发布版本](https://github.com/ProvenceJake/profile-sandbox-browser/releases/tag/v0.14.1) 下载 ZIP，解压后打开 Profile Harbor.app。此版本使用临时签名，尚未获得 Developer ID 签名或 Apple 公证。
+从 [macOS 预发布版本](https://github.com/ProvenceJake/profile-sandbox-browser/releases/tag/v0.15.0) 下载 ZIP，解压后打开 Profile Harbor.app。此版本使用临时签名，尚未获得 Developer ID 签名或 Apple 公证。
 
 1. 在「节点与订阅」添加 HTTP/SOCKS5 节点，或导入含 proxies 列表的 Clash/Mihomo YAML 文件或订阅 URL。单个节点的其他受支持协议也可用 YAML 导入。来源中的名称用于在刷新后匹配节点。
 2. 在「配置文件」创建工作区并绑定节点。自动模式首次使用时下载 DB-IP 离线城市库，手动模式可按中文名称选择语言和城市时区，预览当地时间，也支持自定义语言标签、时区和坐标。浏览器与 Mac 共用实际时钟，网页按 Profile 时区显示当地时间。
 3. 点击「启动」。管理器先经绑定节点验证出口，并经该 Profile 的代理入口复核出口。复核期间只有管理器的认证请求可转发，浏览器须等待复核成功才能访问外网。对外放行前，管理器核对两次本地启动请求的完整 Accept-Language，并逐项核对页面和 Worker 的语言列表及顺序，同时校验时区、首选语言及默认日期与数字格式。任一项不符即停止启动。浏览器首页显示 Profile 名称、语言、时区与当地时间。Firefox 界面翻译取决于已安装的语言包。网页地理位置权限继续由用户逐站授权。
 4. 在首页按 **⌘F** 可按名称、出口 IP、时区或节点搜索，多个关键词用空格分隔。「需处理」显示已断网或出错的配置。Profile 停止后，列表标出上次出口，首次启动前显示待校验。运行时可停止浏览器，或在「更多操作」中切换节点。出口地区变化时可更新环境、保留原环境或取消。切换时关闭此 Profile 的旧网络连接，更改时区或语言会重新启动该浏览器。
-5. 关闭管理窗口后可从菜单栏重新打开，或选择停止所有 Profile 并退出。运行记录支持查看事件、启动耗时、P50/P95 和按 Profile 筛选的资源采样。
+5. 关闭管理窗口后可从菜单栏重新打开，或选择停止所有 Profile 并退出。在配置的「更多操作」中选「查看运行记录」，即可查看该配置的启动记录、事件和资源采样。切换记录类型会保留筛选。
 
 每个 Profile 都有独立的 Firefox 数据目录。旧版 Chrome 配置的节点绑定和运行记录可继续使用。如果 Firefox 实际使用的默认日期或数字区域与配置不符，应用会阻止启动，并在运行记录中显示实际值。在编辑页可填写固定出口 IP，启动或切换节点时如实测地址不匹配，会阻止出网。
 

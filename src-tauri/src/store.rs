@@ -171,6 +171,8 @@ impl Store {
         CREATE TABLE IF NOT EXISTS metrics(launch TEXT NOT NULL,ts INTEGER NOT NULL,memory_mb REAL,cpu REAL,tabs INTEGER);
         CREATE INDEX IF NOT EXISTS metrics_ts ON metrics(ts);
         CREATE TABLE IF NOT EXISTS events(ts INTEGER NOT NULL,profile TEXT,detail TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS events_profile ON events(profile);
+        CREATE INDEX IF NOT EXISTS launches_profile ON launches(profile);
         CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS obsolete_keys(key TEXT PRIMARY KEY);
         PRAGMA user_version=1;")?;
@@ -413,6 +415,24 @@ impl Store {
             .execute("INSERT OR REPLACE INTO settings VALUES(?,?)", [k, v])?;
         Ok(())
     }
+    pub fn history(&self, kind: &str, profile: &str) -> Result<Vec<Value>> {
+        let select = match kind {
+            "launches" => {
+                "SELECT profile,started,ready_ms,verify_ms,ip,country,slot,end_reason FROM launches"
+            }
+            "events" => "SELECT ts,profile,detail FROM events",
+            _ => anyhow::bail!("未知的记录类型"),
+        };
+        if profile.is_empty() {
+            self.records(&format!("{select} ORDER BY rowid DESC LIMIT 80"))
+        } else {
+            valid_id(profile)?;
+            self.records_with(
+                &format!("{select} WHERE profile=? ORDER BY rowid DESC LIMIT 80"),
+                [profile],
+            )
+        }
+    }
     pub fn records(&self, sql: &str) -> Result<Vec<Value>> {
         self.records_with(sql, [])
     }
@@ -440,5 +460,39 @@ impl Store {
             out.push(Value::Object(obj));
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_history_filters_before_applying_the_row_limit() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path().to_owned())?;
+        let wanted = id();
+        let other = id();
+        for i in 0..90 {
+            let profile = if i == 0 { &wanted } else { &other };
+            store.db.execute(
+                "INSERT INTO events VALUES(?,?,?)",
+                params![i, profile, "test"],
+            )?;
+            store.db.execute(
+                "INSERT INTO launches(id,profile,started) VALUES(?,?,?)",
+                params![id(), profile, i],
+            )?;
+        }
+        for kind in ["events", "launches"] {
+            let all = store.history(kind, "")?;
+            assert_eq!(all.len(), 80);
+            assert!(all.iter().all(|row| row["profile"] == other));
+            let selected = store.history(kind, &wanted)?;
+            assert_eq!(selected.len(), 1);
+            assert_eq!(selected[0]["profile"], wanted);
+            assert!(store.history(kind, "invalid id").is_err());
+        }
+        Ok(())
     }
 }

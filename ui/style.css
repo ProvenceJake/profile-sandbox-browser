@@ -131,7 +131,8 @@ input, select, textarea { width: 100%; min-width: 0; border: 1px solid var(--lin
 input[type=search] { appearance: none; padding-inline: 32px; font-weight: 400; }
 textarea, code { font-family: ui-monospace, monospace; }
 textarea { resize: vertical; }
-label:has(#metricProfile) { max-width: 260px; }
+.toolbar .history-filter { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0; font-size: 13px; }
+.history-filter select { width: auto; max-width: min(260px, 100%); }
 label { display: grid; gap: 5px; margin: 12px 0; font-weight: 550; }
 .pair { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 14px; }
 .panel p { margin: 8px 0 16px; overflow-wrap: anywhere; }

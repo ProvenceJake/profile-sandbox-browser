@@ -26,15 +26,10 @@ let state,
   profileScope = "all",
   submitAction,
   cancelAction;
-const time = (epoch) =>
-  epoch
-    ? new Date(epoch * 1000).toLocaleString("zh-CN", {
-        month: "short",
-        day: "numeric",
-        hour: "2-digit",
-        minute: "2-digit",
-      })
-    : "—";
+const recordTime = new Intl.DateTimeFormat("zh-CN", {
+  month: "short", day: "numeric", hour: "2-digit", minute: "2-digit",
+});
+const time = (epoch) => epoch ? recordTime.format(epoch * 1000) : "—";
 function button(action, label, id = "", cls = "") {
   return (
     '<button type="button" data-action="' +
@@ -137,17 +132,46 @@ $("form").onsubmit = async (ev) => {
     $("formError").hidden = false;
   } finally {
     busy = false;
+    refreshIfIdle();
     $("submit").disabled = false;
   }
 };
-let metricProfile = "",
-  report = { samples: [], n: 0 };
-async function sync() {
-  state = await invoke("snapshot");
-  nodesById = new Map(state.nodes.map((node) => [node.id, node]));
-  if (view === "history" && activity === "metrics")
-    report = await invoke("metrics", { id: metricProfile });
+let historyProfile = "", historyData = null, historyError = "";
+let historyRequest = 0, snapshotRequest = 0;
+let pendingUpdate = false;
+
+async function loadHistory(reset = false) {
+  const request = ++historyRequest;
+  if (reset) {
+    historyData = null;
+    historyError = "";
+    draw();
+  }
+  try {
+    const data = activity === "metrics"
+      ? await invoke("metrics", { id: historyProfile })
+      : await invoke("history", { kind: activity, id: historyProfile });
+    if (request !== historyRequest || view !== "history") return;
+    historyData = data;
+    historyError = "";
+  } catch (err) {
+    if (request !== historyRequest || view !== "history") return;
+    historyError = String(err);
+  }
   draw();
+}
+
+async function sync() {
+  pendingUpdate = false;
+  const request = ++snapshotRequest;
+  const next = await invoke("snapshot", { includeHistory: false });
+  if (request !== snapshotRequest) return;
+  state = next;
+  nodesById = new Map(state.nodes.map((node) => [node.id, node]));
+  const removed = historyProfile && !state.profiles.some((p) => p.id === historyProfile);
+  if (removed) historyProfile = "";
+  if (view === "history") await loadHistory(Boolean(removed));
+  else draw();
 }
 function empty(title, description, action, label) {
   return (
@@ -189,6 +213,7 @@ function profileCards() {
       active
         ? button("switch", p.state === "Paused" ? "重新校验" : "切换节点", p.id)
         : button("edit", "编辑", p.id),
+      button("profileHistory", "查看运行记录", p.id),
       button("clone", "复制配置", p.id),
       active ? "" : button("delete", "移入回收目录", p.id, "danger"),
     ].join("");
@@ -271,17 +296,16 @@ function nodesPage() {
     .join("");
 }
 function historyPage() {
-  const launch = activity === "launches",
-    rows = state[activity];
+  const launch = activity === "launches";
   const tabs = [["launches", "启动记录"], ["metrics", "资源采样"], ["events", "事件"]];
   let html = '<div class="toolbar"><div class="segments" role="group" aria-label="记录类型">' +
     tabs.map(([key, label]) => `<button type="button" data-action="${key}" aria-pressed="${activity === key}">${label}</button>`).join("") +
-    "</div></div>";
+    '</div><label class="history-filter"><span>配置文件</span><select id="historyProfile"><option value="">全部配置文件</option>' +
+    options(state.profiles, historyProfile) + '</select></label></div>';
+  if (historyError) return html + '<p role="alert" class="error">' + e(historyError) + '</p>' + button("reloadHistory", "重试");
+  if (historyData === null) return html + '<p role="status" class="muted">正在读取记录…</p>';
   if (activity === "metrics") {
-    html +=
-      '<label>查看 Profile<select id="metricProfile"><option value="">全部 Profile</option>' +
-      options(state.profiles, metricProfile) +
-      "</select></label>";
+    const report = historyData;
     html +=
       '<div class="panel"><h3>近 30 天的启动耗时</h3><div class="details">' +
       info("已就绪的启动次数", report.n) +
@@ -314,6 +338,7 @@ function historyPage() {
       "</tbody></table></div>"
     );
   }
+  const rows = historyData;
   if (!rows.length)
     return (
       html + empty("暂无记录", "启动浏览器或处理节点变更后，记录会出现在这里。")
@@ -384,6 +409,8 @@ function runtimePage() {
 }
 function draw() {
   if (!state) return;
+  const focused = document.activeElement;
+  const focusedHistoryTab = focused?.closest('[aria-label="记录类型"] button')?.dataset.action;
   const names = {
     profiles: "配置文件",
     nodes: "节点与订阅",
@@ -435,11 +462,14 @@ function draw() {
   }
   document.querySelectorAll(".more").forEach((menu) => { menu.open = expanded.has(menu.dataset.profile); });
   document.querySelectorAll("details[data-source]").forEach((item) => { item.open = openSources.has(item.dataset.source); });
-  if ($("metricProfile"))
-    $("metricProfile").onchange = async (ev) => {
-      metricProfile = ev.target.value;
-      await sync();
+  if ($("historyProfile")) {
+    $("historyProfile").onchange = (ev) => {
+      historyProfile = ev.target.value;
+      loadHistory(true);
     };
+    if (focused?.id === "historyProfile") $("historyProfile").focus({ preventScroll: true });
+    if (focusedHistoryTab) document.querySelector(`[data-action="${focusedHistoryTab}"]`)?.focus({ preventScroll: true });
+  }
   if ($("search"))
     $("search").oninput = (ev) => {
       filter = ev.target.value;
@@ -694,6 +724,7 @@ async function run(op, payload, msg) {
     await sync();
   } finally {
     busy = false;
+    refreshIfIdle();
   }
 }
 document.addEventListener("keydown", (ev) => {
@@ -720,7 +751,8 @@ document.addEventListener("click", async (ev) => {
     if (busy) return;
     view = b.dataset.nav;
     notice();
-    draw();
+    if (view === "history") await loadHistory(true);
+    else draw();
     return;
   }
   if (b.dataset.scope) {
@@ -736,9 +768,17 @@ document.addEventListener("click", async (ev) => {
     s = state.sources.find((s) => s.id === id);
   if (a === "new" || a === "edit") return editProfile(p);
   if (a === "addSource" || a === "replace") return sourceForm(s);
-  if (["launches", "metrics", "events"].includes(a)) {
-    activity = a;
-    await sync();
+  if (a === "profileHistory") {
+    historyProfile = id;
+    activity = "launches";
+    view = "history";
+    notice();
+    await loadHistory(true);
+    return;
+  }
+  if (a === "reloadHistory" || ["launches", "metrics", "events"].includes(a)) {
+    if (a !== "reloadHistory") activity = a;
+    await loadHistory(true);
     return;
   }
   if (a === "switch")
@@ -803,16 +843,25 @@ document.addEventListener("click", async (ev) => {
     }[a] || "正在处理",
   );
 });
+function refreshIfIdle() {
+  if (pendingUpdate && !busy && !$("dialog").open && !document.querySelector(".more[open]")) {
+    sync().catch((err) => notice(String(err), true));
+  }
+}
+$("dialog").addEventListener("close", refreshIfIdle);
+document.addEventListener("toggle", (ev) => {
+  if (ev.target.matches(".more") && !ev.target.open) refreshIfIdle();
+}, true);
 (async () => {
   try {
-    await sync();
     await window.__TAURI__.event.listen("harbor-phase", (ev) => {
       if (busy) notice(String(ev.payload) + "…");
     });
     await window.__TAURI__.event.listen("harbor-updated", () => {
-      if (!busy && !$("dialog").open && !document.activeElement?.closest(".more[open]"))
-        sync().catch((err) => notice(String(err), true));
+      pendingUpdate = true;
+      refreshIfIdle();
     });
+    await sync();
   } catch (err) {
     notice("管理器连接失败：" + err, true);
   }

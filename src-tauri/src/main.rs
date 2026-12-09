@@ -83,7 +83,7 @@ async fn operate(
                 .act(&op, payload)
         })()
         .map_err(|e| e.to_string());
-        if !matches!(op.as_str(), "snapshot" | "metrics") {
+        if !matches!(op.as_str(), "snapshot" | "metrics" | "history") {
             let _ = app.emit("harbor-updated", ());
         }
         result

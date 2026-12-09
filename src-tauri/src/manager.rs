@@ -124,7 +124,7 @@ impl Manager {
         }
         self.store.event(k, &e.to_string());
     }
-    pub fn snapshot(&self) -> Result<Value> {
+    pub fn snapshot(&self, include_history: bool) -> Result<Value> {
         let mut profiles = vec![];
         for p in self.store.profiles()? {
             let mut v = json!(p);
@@ -145,14 +145,31 @@ impl Manager {
             }
             profiles.push(v);
         }
-        Ok(
-            json!({"profiles":profiles,"trash":self.store.records("SELECT id,json_extract(data,'$.name') AS name,deleted FROM profiles WHERE deleted IS NOT NULL ORDER BY deleted DESC")?,"nodes":self.store.nodes()?,"sources":self.store.sources()?,"firefox":runtime::firefox(&self.store).is_file(),"firefoxPath":runtime::firefox(&self.store),"managed":self.store.setting("firefox-runtime","system")=="managed","geo":self.store.root.join("runtime/city.mmdb").is_file(),"core":self.core.is_some(),"echo":self.store.setting("echo",runtime::TRACE),"fallback":self.store.setting("fallback",runtime::IPIFY),"events":self.store.records("SELECT ts,profile,detail FROM events ORDER BY rowid DESC LIMIT 80")?,"launches":self.store.records("SELECT profile,started,ready_ms,verify_ms,ip,country,slot,end_reason FROM launches ORDER BY rowid DESC LIMIT 80")?}),
-        )
+        let firefox = runtime::firefox(&self.store);
+        let mut result = json!({
+            "profiles": profiles,
+            "trash": self.store.records("SELECT id,json_extract(data,'$.name') AS name,deleted FROM profiles WHERE deleted IS NOT NULL ORDER BY deleted DESC")?,
+            "nodes": self.store.nodes()?,
+            "sources": self.store.sources()?,
+            "firefox": firefox.is_file(),
+            "firefoxPath": firefox,
+            "managed": self.store.setting("firefox-runtime", "system") == "managed",
+            "geo": self.store.root.join("runtime/city.mmdb").is_file(),
+            "core": self.core.is_some(),
+            "echo": self.store.setting("echo", runtime::TRACE),
+            "fallback": self.store.setting("fallback", runtime::IPIFY),
+        });
+        if include_history {
+            result["events"] = Value::Array(self.store.history("events", "")?);
+            result["launches"] = Value::Array(self.store.history("launches", "")?);
+        }
+        Ok(result)
     }
     pub fn act(&mut self, op: &str, v: Value) -> Result<Value> {
         let key = v["id"].as_str().unwrap_or("");
         match op {
-            "snapshot" => return self.snapshot(),
+            "snapshot" => return self.snapshot(v["includeHistory"].as_bool().unwrap_or(true)),
+            "history" => return Ok(Value::Array(self.store.history(field(&v, "kind")?, key)?)),
             "metrics" => {
                 if !key.is_empty() {
                     store::valid_id(key)?;
@@ -742,7 +759,15 @@ mod tests {
             m.act("delete", json!({"id":k}))?;
             m.act("purge", json!({"id":k}))?;
             assert!(!temp.path().join("trash").join(k).exists());
-            assert!(m.snapshot()?["launches"].as_array().unwrap().len() >= 5);
+            let compact = m.act("snapshot", json!({"includeHistory":false}))?;
+            assert!(compact.get("events").is_none() && compact.get("launches").is_none());
+            assert!(
+                m.act("snapshot", json!({}))?["launches"]
+                    .as_array()
+                    .unwrap()
+                    .len()
+                    >= 5
+            );
             Ok(())
         })();
         m.shutdown();
