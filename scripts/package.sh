@@ -31,6 +31,10 @@ if [[ ! -f "$core_archive" ]]; then
   mv "$stage/core.gz" "$core_archive"
 fi
 echo "$core_digest  $core_archive" | shasum -a 256 -c -
+# Keep panic locations useful without publishing the builder's home directory.
+if [[ -z "${CARGO_ENCODED_RUSTFLAGS:-}" && -z "${RUSTFLAGS:-}" && -n "${HOME:-}" ]]; then
+  export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$HOME=/build"
+fi
 CARGO_PROFILE_RELEASE_STRIP=none cargo build --release --locked --manifest-path src-tauri/Cargo.toml
 app="$stage/Profile Harbor.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$stage/AppIcon.iconset"

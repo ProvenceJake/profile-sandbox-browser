@@ -76,7 +76,7 @@ try {
   const geo = await evidence("geo");
 
   console.log("\nProfile Harbor · 本机隔离基线");
-  report("两个历史发布包在真实数据库副本上升级", upgraded);
+  report("历史发布包在真实数据库副本上升级", upgraded);
   report("降级后失效套接字阻断 IPv4 / IPv6，抓包无直连", downgraded && downgradePackets.ok, downgradePackets.detail);
   report("Rust 单元回归", unit);
   report("Firefox / Mihomo 桌面回归", desktop);

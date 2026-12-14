@@ -1,6 +1,6 @@
 use crate::{
     gate::{Gate, LocalRequest},
-    store::{atomic, Environment, Profile},
+    store::{atomic, private_directory, Environment, Profile},
     supervisor,
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -9,7 +9,10 @@ use serde_json::{json, Value};
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
-    os::{fd::AsRawFd, unix::fs::MetadataExt},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{MetadataExt, OpenOptionsExt},
+    },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::mpsc::{Receiver, RecvTimeoutError},
@@ -131,18 +134,31 @@ fn check_environments(rows: &[Value], expected: &[&str]) -> Result<()> {
     Ok(())
 }
 
+fn prepare_directory(dir: &Path) -> Result<()> {
+    private_directory(dir.parent().context("配置目录缺失")?)?;
+    private_directory(dir)?;
+    let file = match fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(dir.join(".parentlock"))
+    {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        result => result.context("无法读取 Firefox 配置锁")?,
+    };
+    ensure!(file.metadata()?.is_file(), "Firefox 配置锁类型无效");
+    let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+    lock.l_type = libc::F_WRLCK;
+    lock.l_whence = libc::SEEK_SET as i16;
+    ensure!(
+        unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &mut lock) } != -1
+            && lock.l_type == libc::F_UNLCK,
+        "此 Firefox 配置正在使用"
+    );
+    Ok(())
+}
+
 fn preferences(dir: &Path, p: &Profile, socket: &Path) -> Result<()> {
-    fs::create_dir_all(dir)?;
-    if let Ok(file) = fs::File::open(dir.join(".parentlock")) {
-        let mut lock: libc::flock = unsafe { std::mem::zeroed() };
-        lock.l_type = libc::F_WRLCK;
-        lock.l_whence = libc::SEEK_SET as i16;
-        ensure!(
-            unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &mut lock) } != -1
-                && lock.l_type == libc::F_UNLCK,
-            "此 Firefox 配置正在使用"
-        );
-    }
+    prepare_directory(dir)?;
     let geo = json!({"location":{"lat":p.env.lat,"lng":p.env.lng},"accuracy":100.0});
     let settings = json!({
         "network.proxy.type":1,"network.proxy.http":"","network.proxy.http_port":0,"network.proxy.share_proxy_settings":false,
@@ -272,7 +288,7 @@ impl Browser {
             let LocalRequest {
                 stream: mut conn,
                 authority,
-            } = match listener.recv_timeout(Duration::from_millis(50)) {
+            } = match listener.recv_timeout(Duration::from_millis(250)) {
                 Ok(request) => request,
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(e) => return Err(e.into()),
@@ -322,7 +338,8 @@ impl Browser {
 
 struct TabCount {
     file: PathBuf,
-    saved: Option<(fs::Metadata, usize)>,
+    // Cache invalid snapshots as well. Only a new revision warrants another decode.
+    saved: Option<(fs::Metadata, Option<usize>)>,
 }
 
 impl TabCount {
@@ -344,16 +361,25 @@ impl TabCount {
     }
 
     fn read(&mut self) -> Option<usize> {
-        let mut file = fs::File::open(&self.file).ok()?;
-        let revision = file.metadata().ok()?;
+        let revision = fs::symlink_metadata(&self.file).ok()?;
+        if !revision.is_file() {
+            return None;
+        }
         if let Some((previous, count)) = &self.saved {
             if Self::same_revision(&revision, previous) {
-                return Some(*count);
+                return *count;
             }
         }
-        self.saved = None;
         const MAX_COMPRESSED: u64 = 16 * 1024 * 1024;
-        if revision.len() > MAX_COMPRESSED {
+        if !(12..=MAX_COMPRESSED).contains(&revision.len()) {
+            return None;
+        }
+        let mut file = fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&self.file)
+            .ok()?;
+        if !Self::same_revision(&revision, &file.metadata().ok()?) {
             return None;
         }
         let mut data = Vec::with_capacity(revision.len() as usize);
@@ -366,12 +392,21 @@ impl TabCount {
         {
             return None;
         }
+        let count = Self::decode(&data);
+        self.saved = Some((revision, count));
+        count
+    }
+
+    fn decode(data: &[u8]) -> Option<usize> {
         let block = data.strip_prefix(b"mozLz40\0")?;
         let size = u32::from_le_bytes(block.get(..4)?.try_into().ok()?) as usize;
         if size > 32 * 1024 * 1024 {
             return None;
         }
         let bytes = lz4_flex::block::decompress(block.get(4..)?, size).ok()?;
+        if bytes.len() != size {
+            return None;
+        }
         #[derive(Deserialize)]
         struct Session {
             windows: Vec<Window>,
@@ -381,9 +416,7 @@ impl TabCount {
             tabs: Vec<IgnoredAny>,
         }
         let session: Session = serde_json::from_slice(&bytes).ok()?;
-        let count = session.windows.iter().map(|window| window.tabs.len()).sum();
-        self.saved = Some((revision, count));
-        Some(count)
+        Some(session.windows.iter().map(|window| window.tabs.len()).sum())
     }
 }
 
@@ -393,11 +426,8 @@ fn respond(s: &mut impl Write, status: &str, body: &str) -> std::io::Result<()> 
 
 impl Drop for Browser {
     fn drop(&mut self) {
-        if let Some(mut guard) = self.guard.take() {
-            if let Some(mut pipe) = guard.stdin.take() {
-                let _ = pipe.write_all(b"S");
-            }
-            let _ = guard.wait();
+        if let Some(guard) = self.guard.take() {
+            supervisor::stop_guard(guard);
         }
         if self.child.try_wait().ok().flatten().is_none() {
             let _ = self.child.kill();
@@ -421,6 +451,24 @@ mod tests {
             &json!({"windows":windows}),
         )?));
         atomic(path, &data)
+    }
+
+    #[test]
+    fn managed_directory_rejects_redirected_profile_and_lock() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir()?;
+        let other = tempfile::tempdir()?;
+        let profile = root.path().join("profile");
+        let firefox = profile.join("firefox");
+        symlink(other.path(), &profile)?;
+        assert!(prepare_directory(&firefox).is_err());
+        assert!(!other.path().join("firefox").exists());
+        fs::remove_file(&profile)?;
+        prepare_directory(&firefox)?;
+        assert_eq!(firefox.metadata()?.mode() & 0o777, 0o700);
+        symlink(other.path().join("missing"), firefox.join(".parentlock"))?;
+        assert!(prepare_directory(&firefox).is_err());
+        Ok(())
     }
 
     #[test]
@@ -457,7 +505,7 @@ mod tests {
                     .ok()
                     .filter(|port| *port > 0)
             });
-            let gate = Gate::new(&store, &p.id)?;
+            let gate = Gate::new(&store, &p.id, std::sync::mpsc::channel().0)?;
             preferences(&dir, &p, &gate.path)?;
             let prefs = fs::read_to_string(dir.join("user.js"))?;
             ensure!(
@@ -497,9 +545,14 @@ mod tests {
         assert_eq!(tabs.read(), None);
         write_session(&tabs.file, json!([{"closedTabs":[]}]))?;
         assert_eq!(tabs.read(), None);
+        assert!(matches!(tabs.saved, Some((_, None))));
         write_session(&tabs.file, json!([]))?;
         assert_eq!(tabs.read(), Some(0));
         fs::remove_file(&tabs.file)?;
+        assert_eq!(tabs.read(), None);
+        let other = dir.path().join("outside.jsonlz4");
+        write_session(&other, json!([{"tabs":[{}]}]))?;
+        std::os::unix::fs::symlink(other, &tabs.file)?;
         assert_eq!(tabs.read(), None);
         Ok(())
     }
@@ -587,12 +640,12 @@ mod tests {
             drop(origin.accept()?);
             origin.set_nonblocking(true)?;
         }
-        let gate = Gate::new(&store, &profile.id)?;
+        let gate = Gate::new(&store, &profile.id, std::sync::mpsc::channel().0)?;
         let mut proxy = gate.local(None);
         let dir = directory.path().join("firefox");
         preferences(&dir, &profile, &gate.path)?;
         let browser_url = format!("http://localhost:{}/", ipv4.local_addr()?.port());
-        let binary = runtime::firefox(&store);
+        let binary = runtime::firefox(&store)?;
         let child = spawn(&binary, &dir, &profile.env, &browser_url)?;
         let mut browser = Browser {
             child,

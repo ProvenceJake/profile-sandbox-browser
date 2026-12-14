@@ -21,8 +21,30 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpStream, UnixListener, UnixStream},
-    sync::watch,
+    sync::{watch, Semaphore},
 };
+
+// Count handshakes and established relays against the same per-profile budget.
+const MAX_RELAYS: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fault {
+    CoreExited,
+    ExitChanged,
+    ProbeFailed,
+    ListenerFailed,
+}
+
+impl Fault {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::CoreExited => "代理内核退出，已阻断",
+            Self::ExitChanged => "会话出口或固定 IP 不匹配，已阻断",
+            Self::ProbeFailed => "会话出口复核失败或超时，已阻断",
+            Self::ListenerFailed => "代理入口监听失败，已阻断，请重启此配置",
+        }
+    }
+}
 
 pub struct LocalRequest {
     pub stream: LocalStream,
@@ -35,8 +57,8 @@ enum Route {
         host: Option<String>,
         requests: mpsc::SyncSender<LocalRequest>,
     },
-    Open(Inbound, Arc<()>),
-    Blocked(&'static str),
+    Open(Arc<Inbound>),
+    Blocked(Fault),
 }
 
 pub struct Gate {
@@ -59,7 +81,7 @@ fn socket_path(dir: &Path) -> Result<PathBuf> {
 }
 
 impl Gate {
-    pub fn new(store: &Store, profile: &str) -> Result<Self> {
+    pub fn new(store: &Store, profile: &str, wake: mpsc::Sender<()>) -> Result<Self> {
         let directory = tempfile::Builder::new().prefix("ph-").tempdir_in("/tmp")?;
         fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))?;
         let path = socket_path(directory.path())?;
@@ -71,10 +93,8 @@ impl Gate {
         let (state, routes) = watch::channel(Route::Closed);
         let owner = Arc::new(OnceLock::<Owner>::new());
         let identity = owner.clone();
-        let db = rusqlite::Connection::open_with_flags(
-            store.root.join("harbor.sqlite3"),
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
-        )?;
+        let db =
+            crate::store::open_database(&store.root, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         let profile = profile.to_owned();
         let (denied, mut events) = tokio::sync::mpsc::channel::<(i64, Option<i32>)>(32);
         thread::Builder::new()
@@ -103,19 +123,36 @@ impl Gate {
         let last_peer = Arc::new(std::sync::atomic::AtomicI32::new(0));
         #[cfg(test)]
         let observed = last_peer.clone();
+        let monitor = state.clone();
         let task = crate::proxy::NET.spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
+            let budget = Arc::new(Semaphore::new(MAX_RELAYS));
+            let mut previous_denial = None;
+            loop {
+                let stream = match listener.accept().await {
+                    Ok((stream, _)) => stream,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted
+                        ) =>
+                    {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        continue;
+                    }
+                    Err(_) => break,
+                };
                 let token = AuditToken::read(stream.as_raw_fd());
                 let Some(_peer) =
                     token.filter(|t| identity.get().is_some_and(|owner| owner.permits(*t)))
                 else {
                     drop(stream);
-                    if denied
-                        .send((crate::store::now(), token.map(AuditToken::pid)))
-                        .await
-                        .is_err()
-                    {
-                        break;
+                    // Record the first refusal for a PID in each second, not a row per retry.
+                    let event = (crate::store::now(), token.map(AuditToken::pid));
+                    if previous_denial != Some(event) {
+                        if denied.send(event).await.is_err() {
+                            break;
+                        }
+                        previous_denial = Some(event);
                     }
                     continue;
                 };
@@ -126,13 +163,19 @@ impl Gate {
                 if matches!(route, Route::Closed | Route::Blocked(_)) {
                     continue;
                 }
+                let Ok(permit) = budget.clone().try_acquire_owned() else {
+                    continue;
+                };
                 tokio::spawn(async move {
+                    let _permit = permit;
                     tokio::select! {biased;
                         _ = generation.changed() => {},
                         _ = forward(stream, route) => {},
                     }
                 });
             }
+            monitor.send_replace(Route::Blocked(Fault::ListenerFailed));
+            let _ = wake.send(());
         });
         Ok(Self {
             _directory: directory,
@@ -151,13 +194,23 @@ impl Gate {
     }
     pub fn local(&self, host: Option<String>) -> mpsc::Receiver<LocalRequest> {
         let (requests, rx) = mpsc::sync_channel(32);
-        self.state.send_replace(Route::Local { host, requests });
+        self.replace(Route::Local { host, requests });
         rx
     }
-    pub fn close(&self) {
-        self.state.send_replace(Route::Closed);
+    // A failed listener cannot be reused, even after a new successful exit check.
+    fn replace(&self, next: Route) -> bool {
+        self.state.send_if_modified(|current| {
+            if matches!(current, Route::Blocked(Fault::ListenerFailed)) {
+                return false;
+            }
+            *current = next;
+            true
+        })
     }
-    pub fn fault(&self) -> Option<&'static str> {
+    pub fn close(&self) {
+        self.replace(Route::Closed);
+    }
+    pub fn fault(&self) -> Option<Fault> {
         match &*self.state.borrow() {
             Route::Blocked(reason) => Some(*reason),
             _ => None,
@@ -168,15 +221,17 @@ impl Gate {
         target: Inbound,
         expected: IpAddr,
         pin: Option<IpAddr>,
-        urls: [String; 2],
+        probe: runtime::ExitProbe,
         mut exited: watch::Receiver<bool>,
         wake: mpsc::Sender<()>,
         period: Duration,
     ) -> Result<()> {
         ensure!(!*exited.borrow(), "代理内核已退出");
-        let id = Arc::new(());
-        self.state
-            .send_replace(Route::Open(target.clone(), id.clone()));
+        let target = Arc::new(target);
+        ensure!(
+            self.replace(Route::Open(target.clone())),
+            Fault::ListenerFailed.message()
+        );
         let state = self.state.clone();
         let mut replaced = state.subscribe();
         crate::proxy::NET.spawn(async move {
@@ -186,16 +241,10 @@ impl Gate {
                     let deadline = tokio::time::Instant::now() + period;
                     tokio::time::sleep_until(deadline - (period / 2).min(Duration::from_secs(10)))
                         .await;
-                    let urls = urls.clone();
-                    let target = target.clone();
-                    let probe = tokio::task::spawn_blocking(move || {
-                        runtime::probe_exit(&urls, target.proxy()?)
-                    });
-                    match tokio::time::timeout_at(deadline, probe).await {
-                        Ok(Ok(Ok((ip, _, _)))) if ip == expected && pin.is_none_or(|p| p == ip) => {
-                        }
-                        Ok(Ok(Ok(_))) => return "会话出口或固定 IP 不匹配，已阻断",
-                        _ => return "会话出口复核失败或超时，已阻断",
+                    match tokio::time::timeout_at(deadline, probe.check()).await {
+                        Ok(Ok((ip, _))) if ip == expected && pin.is_none_or(|p| p == ip) => {}
+                        Ok(Ok(_)) => return Fault::ExitChanged,
+                        _ => return Fault::ProbeFailed,
                     }
                 }
             };
@@ -206,11 +255,11 @@ impl Gate {
             };
             let reason = tokio::select! {biased;
                 _=replaced.changed()=>return,
-                _=death=>"代理内核退出，已阻断",
+                _=death=>Fault::CoreExited,
                 reason=probes=>reason,
             };
             if state.send_if_modified(|route| {
-                if matches!(route,Route::Open(_,current) if Arc::ptr_eq(current,&id)) {
+                if matches!(route,Route::Open(current) if Arc::ptr_eq(current,&target)) {
                     *route = Route::Blocked(reason);
                     true
                 } else {
@@ -222,9 +271,9 @@ impl Gate {
         });
         Ok(())
     }
-    pub fn verify_exit(&self, store: &Store, target: &Inbound, expected: IpAddr) -> Result<()> {
+    pub fn verify_exit(&self, probe: &runtime::ExitProbe, expected: IpAddr) -> Result<()> {
         self.close();
-        let actual = runtime::verify_exit_with_proxy(store, target.proxy()?)?.0;
+        let actual = crate::proxy::NET.block_on(probe.check())?.0;
         ensure!(actual == expected, "Firefox 代理入口出口不一致");
         Ok(())
     }
@@ -304,7 +353,7 @@ async fn forward(mut front: UnixStream, route: Route) -> Result<()> {
             front.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).await?;
             tokio::io::copy_bidirectional(&mut front, &mut local).await?;
         }
-        Route::Open(target, _) => {
+        Route::Open(target) => {
             let mut upstream = tokio::time::timeout(Duration::from_secs(5), async {
                 let mut upstream = TcpStream::connect(("127.0.0.1", target.port)).await?;
                 upstream.write_all(&[5, 1, 2]).await?;
@@ -346,7 +395,7 @@ mod tests {
         let store = Store::open(root.path().to_owned())?;
         store.setting_set("echo", "http://localhost/echo")?;
         store.setting_set("fallback", "")?;
-        let gate = Gate::new(&store, "test")?;
+        let gate = Gate::new(&store, "test", mpsc::channel().0)?;
         gate.attach(std::process::id())?;
         let socket = gate.path.clone();
         let _old_route = gate.local(Some("local-check.invalid".into()));
@@ -375,8 +424,9 @@ mod tests {
             stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\n9.9.9.9")?;
             Ok(())
         });
+        let probe = runtime::ExitProbe::new(&store, inbound.proxy()?)?;
         let check = thread::spawn(move || {
-            let result = gate.verify_exit(&store, &inbound, "8.8.8.8".parse().unwrap());
+            let result = gate.verify_exit(&probe, "8.8.8.8".parse().unwrap());
             (gate, result)
         });
         let denied = || -> Result<()> {

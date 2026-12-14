@@ -1,7 +1,10 @@
+pub mod activity;
+pub mod sources;
+
 use crate::{
     browser::Browser,
     gate::Gate,
-    proxy::Core,
+    proxy::{Core, NET, SLOT_COUNT},
     runtime,
     store::{self, Profile, Store},
     supervisor::{self, Sampler},
@@ -16,6 +19,17 @@ use std::{
     sync::mpsc::Sender,
     time::{Duration, Instant},
 };
+const SAMPLE_PERIOD: Duration = Duration::from_secs(10);
+const HEALTH_PERIOD: Duration = Duration::from_secs(30);
+const CORE_IDLE: Duration = Duration::from_secs(300);
+const MAINTENANCE_PERIOD: Duration = Duration::from_secs(3600);
+
+pub enum Update {
+    None,
+    State,
+    Metrics(Value),
+}
+
 struct Live {
     browser: Browser,
     gate: Gate,
@@ -34,7 +48,7 @@ pub struct Manager {
     recheck_period: Duration,
     pub warn: Box<dyn Fn(&str) + Send + Sync>,
     sampled: Instant,
-    maintenance: Instant,
+    maintenance_due: Instant,
     engine: PathBuf,
     pub phase: Box<dyn Fn(&str, &str) + Send + Sync>,
 }
@@ -44,7 +58,7 @@ pub fn field<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
 impl Manager {
     pub fn new(store: Store, wake: Sender<()>, engine: PathBuf) -> Result<Self> {
         supervisor::recover(&store.root.join("children"))?;
-        for f in ["config.yaml", "nodes.yaml", "api.sock"] {
+        for f in ["config.yaml", "api.sock"] {
             let _ = fs::remove_file(store.root.join("engine").join(f));
         }
         store.db.execute(
@@ -60,7 +74,7 @@ impl Manager {
             recheck_period: Duration::from_secs(60),
             warn: Box::new(|_| {}),
             sampled: Instant::now(),
-            maintenance: Instant::now(),
+            maintenance_due: Instant::now() + MAINTENANCE_PERIOD,
             engine,
             phase: Box::new(|_, _| {}),
         })
@@ -120,6 +134,10 @@ impl Manager {
         }
     }
     pub fn shutdown(&mut self) {
+        // Revoke every route before waiting on the first browser or controller.
+        for l in self.live.values() {
+            l.gate.close();
+        }
         for k in self.live.keys().cloned().collect::<Vec<_>>() {
             self.end(&k, "管理器退出");
         }
@@ -136,72 +154,12 @@ impl Manager {
         }
         self.store.event(k, &e.to_string());
     }
-    pub fn snapshot(&self, include_history: bool) -> Result<Value> {
-        let mut profiles = vec![];
-        for p in self.store.profiles()? {
-            let mut v = json!(p);
-            v["state"] = json!(if let Some(l) = self.live.get(&p.id) {
-                if l.paused {
-                    "Paused"
-                } else {
-                    "Running"
-                }
-            } else if p.error.is_empty() {
-                "Stopped"
-            } else {
-                "Error"
-            });
-            if let Some(l) = self.live.get(&p.id) {
-                v["metrics"] = l.stats.clone();
-                v["slot"] = json!(l.slot + 1);
-            }
-            profiles.push(v);
-        }
-        let firefox = runtime::firefox(&self.store);
-        let mut result = json!({
-            "profiles": profiles,
-            "appVersion": env!("CARGO_PKG_VERSION"),
-            "trash": self.store.records("SELECT id,json_extract(data,'$.name') AS name,deleted FROM profiles WHERE deleted IS NOT NULL ORDER BY deleted DESC")?,
-            "nodes": self.store.nodes()?,
-            "sources": self.store.sources()?,
-            "firefox": firefox.is_file(),
-            "firefoxPath": firefox,
-            "managed": self.store.setting("firefox-runtime", "system") == "managed",
-            "geo": self.store.root.join("runtime/city.mmdb").is_file(),
-            "core": self.core.is_some(),
-            "echo": self.store.setting("echo", runtime::TRACE),
-            "fallback": self.store.setting("fallback", runtime::IPIFY),
-        });
-        if include_history {
-            result["events"] = Value::Array(self.store.history("events", "")?);
-            result["launches"] = Value::Array(self.store.history("launches", "")?);
-        }
-        Ok(result)
-    }
     pub fn act(&mut self, op: &str, v: Value) -> Result<Value> {
         let key = v["id"].as_str().unwrap_or("");
         match op {
-            "snapshot" => return self.snapshot(v["includeHistory"].as_bool().unwrap_or(true)),
-            "history" => return Ok(Value::Array(self.store.history(field(&v, "kind")?, key)?)),
-            "metrics" => {
-                if !key.is_empty() {
-                    store::valid_id(key)?;
-                }
-                let samples=self.store.records_with("SELECT m.ts,m.memory_mb,m.cpu,m.tabs,l.profile FROM metrics m JOIN launches l ON m.launch=l.id WHERE (?1='' OR l.profile=?1) ORDER BY m.ts DESC LIMIT 200",[key])?;
-                let mut q=self.store.db.prepare("SELECT ready_ms FROM launches WHERE ready_ms IS NOT NULL AND (?1='' OR profile=?1) AND started>=?2 ORDER BY ready_ms")?;
-                let times = q
-                    .query_map(params![key, store::now() - 30 * 86400], |r| {
-                        r.get::<_, i64>(0)
-                    })?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                let rank = |percent: usize| {
-                    times
-                        .get((times.len() * percent).div_ceil(100).saturating_sub(1))
-                        .copied()
-                };
-                return Ok(
-                    json!({"samples":samples,"n":times.len(),"p50":rank(50),"p95":rank(95)}),
-                );
+            #[cfg(test)]
+            "snapshot" | "history" | "metrics" => {
+                return self.sessions().query(&self.store, op, &v)
             }
             "save" => {
                 let node = field(&v, "node")?;
@@ -293,67 +251,10 @@ impl Manager {
                     );
                 }
             }
+            #[cfg(test)]
             "source" | "refresh" | "removeSource" => {
-                let source = if key.is_empty() {
-                    store::id()
-                } else {
-                    store::valid_id(key)?.into()
-                };
-                let affected = self
-                    .store
-                    .nodes()?
-                    .into_iter()
-                    .filter(|n| n["source"] == source)
-                    .map(|n| n["id"].as_str().unwrap().to_owned())
-                    .collect::<Vec<_>>();
-                let keys = self
-                    .live
-                    .keys()
-                    .filter(|k| {
-                        self.store
-                            .profile(k)
-                            .is_ok_and(|p| affected.contains(&p.node))
-                    })
-                    .cloned()
-                    .collect::<Vec<_>>();
-                match op {
-                    "source" => {
-                        let url = v["url"].as_str().filter(|s| !s.trim().is_empty());
-                        let body = if let Some(url) = url {
-                            store::fetch_source(url)?
-                        } else {
-                            field(&v, "yaml")?.to_owned()
-                        };
-                        self.store.import(&source, field(&v, "name")?, url, &body)?;
-                    }
-                    "refresh" => self.store.refresh(&source)?,
-                    _ => self.store.remove_source(&source)?,
-                }
-                for k in &keys {
-                    if let Some(l) = self.live.get_mut(k) {
-                        l.gate.close();
-                        l.paused = true;
-                    }
-                }
-                if self.store.nodes()?.is_empty() {
-                    self.shutdown();
-                }
-                if let Some(c) = &self.core {
-                    if let Err(e) = c.refresh(&self.store) {
-                        self.shutdown();
-                        bail!("节点已保存。内核刷新失败，已关闭会话：{e}")
-                    }
-                }
-                for k in keys {
-                    let p = self.store.profile(&k)?;
-                    if !self.store.has_node(&p.node)? {
-                        self.end(&k, "绑定节点已从来源移除");
-                        self.record_error(&k, &anyhow!("绑定节点已移除，请重新选择"));
-                    } else if let Err(e) = self.transition(&k, &p.node, "", "") {
-                        self.end(&k, "更新后校验失败");
-                        self.record_error(&k, &e);
-                    }
-                }
+                let prepared = sources::PreparedSource::prepare(&self.store, op, &v)?;
+                return self.apply_source(prepared);
             }
             "start" | "switch" => {
                 let p = self.store.profile(key)?;
@@ -391,15 +292,8 @@ impl Manager {
             "settings" => {
                 let echo = field(&v, "echo")?;
                 let fallback = field(&v, "fallback")?;
-                store::checked_url(echo)?;
-                if !fallback.is_empty() {
-                    store::checked_url(fallback)?;
-                }
-                self.store.setting_set("echo", echo)?;
-                self.store.setting_set("fallback", fallback)?;
+                self.store.set_echo_urls(echo, fallback)?;
             }
-            "geo" => runtime::install_geo(&self.store.root)?,
-            "firefox" => runtime::install_firefox(&self.store.root)?,
             _ => bail!("未知操作"),
         }
         Ok(json!({"ok":true}))
@@ -424,7 +318,7 @@ impl Manager {
             l.paused = true;
             l.slot
         } else {
-            (0..5)
+            (0..SLOT_COUNT)
                 .find(|i| !self.live.values().any(|l| l.slot == *i))
                 .context("最多可同时运行 5 个 Profile")?
         };
@@ -434,7 +328,8 @@ impl Manager {
         c.select(slot, node)?;
         let inbound = c.inbounds[slot].clone();
         let result = (|| -> Result<Value> {
-            let (ip, hint, _url) = runtime::verify_exit_with_proxy(&self.store, inbound.proxy()?)?;
+            let probe = runtime::ExitProbe::new(&self.store, inbound.proxy()?)?;
+            let (ip, hint) = NET.block_on(probe.check())?;
             ensure!(
                 p.expected_ip.is_none_or(|expected| expected == ip),
                 "实际出口与固定 IP 不一致，已阻止出网"
@@ -478,12 +373,12 @@ impl Manager {
             }
             p.env.validate()?;
             let verify_ms = started.elapsed().as_millis() as i64;
-            let exe = runtime::firefox(&self.store);
+            let exe = runtime::firefox(&self.store)?;
             if !exe.is_file() {
                 runtime::install_firefox(&self.store.root)?;
             }
             (self.phase)(key, "正在验证浏览器签名及版本");
-            let exe = runtime::firefox(&self.store);
+            let exe = runtime::firefox(&self.store)?;
             let ver = runtime::verify_firefox(&exe)?;
             if let Some(previous) = p.version.strip_prefix("firefox/") {
                 ensure!(
@@ -508,13 +403,13 @@ impl Manager {
             }
             (self.phase)(key, "正在检查浏览器出口、时区和语言");
             if let Some(l) = self.live.get_mut(key) {
-                l.gate.verify_exit(&self.store, &inbound, ip)?;
+                l.gate.verify_exit(&probe, ip)?;
                 self.store.db.execute(
                     "UPDATE launches SET ip=?,country=? WHERE id=?",
                     params![p.ip, p.country, l.launch],
                 )?;
             } else {
-                let gate = Gate::new(&self.store, key)?;
+                let gate = Gate::new(&self.store, key, self.wake.clone())?;
                 let dir = self.store.root.join("profiles").join(key).join("firefox");
                 let browser = Browser::launch(
                     &exe,
@@ -525,7 +420,7 @@ impl Manager {
                 )?;
                 let pid = browser.child.id();
                 self.track(pid, &dir, None)?;
-                if let Err(error) = gate.verify_exit(&self.store, &inbound, ip) {
+                if let Err(error) = gate.verify_exit(&probe, ip) {
                     drop(browser);
                     self.forget(pid);
                     return Err(error);
@@ -554,7 +449,7 @@ impl Manager {
                 inbound,
                 ip,
                 p.expected_ip,
-                runtime::echo_urls(&self.store),
+                probe,
                 self.core.as_ref().unwrap().exited.subscribe(),
                 self.wake.clone(),
                 self.recheck_period,
@@ -571,7 +466,41 @@ impl Manager {
         }
         result
     }
-    pub fn tick(&mut self) -> Result<bool> {
+    pub fn next_wait(&self) -> Duration {
+        let maintenance = self
+            .maintenance_due
+            .saturating_duration_since(Instant::now());
+        let Some(core) = &self.core else {
+            return maintenance;
+        };
+        if self.live.is_empty() {
+            return maintenance.min(CORE_IDLE.saturating_sub(core.idle.elapsed()));
+        }
+        maintenance
+            .min(SAMPLE_PERIOD.saturating_sub(self.sampled.elapsed()))
+            .min(HEALTH_PERIOD.saturating_sub(self.health.elapsed()))
+    }
+
+    pub fn wake_monitor(&self) {
+        let _ = self.wake.send(());
+    }
+
+    pub fn tick(&mut self) -> Result<Update> {
+        // Handle process and route failures before potentially expensive maintenance.
+        let update = self.poll_sessions()?;
+        if Instant::now() >= self.maintenance_due {
+            let delay = if self.store.maintenance().is_ok() {
+                MAINTENANCE_PERIOD
+            } else {
+                eprintln!("本地存储维护未完成，五分钟后重试");
+                Duration::from_secs(300)
+            };
+            self.maintenance_due = Instant::now() + delay;
+        }
+        Ok(update)
+    }
+
+    fn poll_sessions(&mut self) -> Result<Update> {
         let mut changed = false;
         let ended = self
             .live
@@ -597,19 +526,16 @@ impl Manager {
             }
             changed = true;
         }
-        if self.maintenance.elapsed() > Duration::from_secs(3600) {
-            self.store.maintenance()?;
-            self.maintenance = Instant::now();
-        }
         let Some(c) = self.core.as_mut() else {
-            return Ok(changed);
+            return Ok(if changed { Update::State } else { Update::None });
         };
-        if self.live.is_empty() && c.idle.elapsed() > Duration::from_secs(300) {
+        if self.live.is_empty() && c.idle.elapsed() >= CORE_IDLE {
             self.close_core();
-            return Ok(true);
+            return Ok(Update::State);
         }
         let dead = *c.exited.borrow() || c.child.try_wait()?.is_some();
-        let unhealthy = if !dead && self.health.elapsed() >= Duration::from_secs(30) {
+        let unhealthy = if !dead && !self.live.is_empty() && self.health.elapsed() >= HEALTH_PERIOD
+        {
             self.health = Instant::now();
             c.api("GET", "/version", None).is_err()
         } else {
@@ -618,10 +544,11 @@ impl Manager {
         let faults = self
             .live
             .iter()
+            .filter(|(_, l)| !l.paused)
             .filter_map(|(k, l)| {
                 l.gate
                     .fault()
-                    .filter(|r| !r.starts_with("代理内核退出"))
+                    .filter(|r| *r != crate::gate::Fault::CoreExited)
                     .map(|r| (k.clone(), r))
             })
             .collect::<Vec<_>>();
@@ -629,8 +556,8 @@ impl Manager {
             let live = self.live.get_mut(&k).unwrap();
             live.gate.close();
             live.paused = true;
-            self.record_error(&k, &anyhow!(reason));
-            (self.warn)(reason);
+            self.record_error(&k, &anyhow!(reason.message()));
+            (self.warn)(reason.message());
             changed = true;
         }
         if dead || unhealthy {
@@ -656,26 +583,48 @@ impl Manager {
                     self.record_error(&k, &e);
                 }
             }
-            return Ok(true);
+            return Ok(Update::State);
         }
-        if !self.live.is_empty() && self.sampled.elapsed() > Duration::from_secs(10) {
-            let sampled_at = store::now();
-            let tx = self.store.db.transaction()?;
-            let mut insert = tx.prepare("INSERT INTO metrics VALUES(?,?,?,?,?)")?;
-            for l in self.live.values_mut() {
-                let (memory, cpu) = l.sample.sample(l.browser.child.id() as i32);
-                let tabs = l.browser.tabs();
-                l.stats["memory"] = json!(memory);
-                l.stats["cpu"] = json!(cpu);
-                l.stats["tabs"] = json!(tabs);
-                insert.execute(params![l.launch, sampled_at, memory, cpu, tabs])?;
-            }
-            drop(insert);
-            tx.commit()?;
+        let sampled = !self.live.is_empty() && self.sampled.elapsed() >= SAMPLE_PERIOD;
+        if sampled {
             self.sampled = Instant::now();
-            changed = true;
+            self.collect_metrics()?;
         }
-        Ok(changed)
+        if changed {
+            Ok(Update::State)
+        } else if sampled {
+            let metrics = self
+                .live
+                .iter()
+                .map(|(id, session)| (id.clone(), session.stats.clone()))
+                .collect();
+            Ok(Update::Metrics(Value::Object(metrics)))
+        } else {
+            Ok(Update::None)
+        }
+    }
+
+    fn collect_metrics(&mut self) -> Result<()> {
+        // Do not hold the SQLite writer during libproc calls or session file decompression.
+        let sampled_at = store::now();
+        let mut rows = Vec::with_capacity(self.live.len());
+        for live in self.live.values_mut() {
+            let (memory, cpu) = live.sample.sample(live.browser.child.id() as i32);
+            let tabs = live.browser.tabs();
+            live.stats["memory"] = json!(memory);
+            live.stats["cpu"] = json!(cpu);
+            live.stats["tabs"] = json!(tabs);
+            rows.push((&live.launch, memory, cpu, tabs));
+        }
+        let tx = self.store.db.transaction()?;
+        {
+            let mut insert = tx.prepare_cached("INSERT INTO metrics VALUES(?,?,?,?,?)")?;
+            for (launch, memory, cpu, tabs) in rows {
+                insert.execute(params![launch, sampled_at, memory, cpu, tabs])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 }
 impl Drop for Manager {
@@ -688,6 +637,77 @@ impl Drop for Manager {
 mod tests {
     use super::*;
     use std::sync::mpsc;
+    #[test]
+    fn idle_monitor_sleeps_until_maintenance_and_wakes_on_change() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (tx, rx) = mpsc::channel();
+        let mut manager = Manager::new(Store::open(root.path().into())?, tx, PathBuf::new())?;
+        manager.health -= HEALTH_PERIOD;
+        manager.sampled -= SAMPLE_PERIOD;
+        assert!(manager.next_wait() > Duration::from_secs(3500));
+        manager.wake_monitor();
+        rx.recv_timeout(Duration::from_secs(1))?;
+        manager.maintenance_due = Instant::now();
+        assert!(manager.next_wait().is_zero());
+        assert!(matches!(manager.tick()?, Update::None));
+        assert!(manager.next_wait() > Duration::from_secs(3500));
+        assert!(rx.try_recv().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn activity_reader_is_independent_and_does_not_publish_keychain_ids() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::open(root.path().into())?;
+        let source = store::id();
+        store.db.execute(
+            "INSERT INTO sources VALUES(?, 'mock', 1, 0, 'private-revision')",
+            [&source],
+        )?;
+        let activity = activity::Activity::new(root.path())?;
+        store.event("", "committed");
+        let writing = store.db.unchecked_transaction()?;
+        store.event("", "pending");
+        let request = json!({"kind":"events"});
+        let rows = activity.read("history", &request)?;
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        assert_eq!(rows[0]["detail"], "committed");
+        let snapshot = activity.read("snapshot", &json!({"includeHistory":false}))?;
+        assert_eq!(snapshot["sources"][0]["id"], source);
+        assert!(!snapshot.to_string().contains("private-revision"));
+        assert!(activity::open_reader(root.path())?
+            .setting_set("echo", "other")
+            .is_err());
+        writing.commit()?;
+        assert_eq!(activity.read("history", &request)?[0]["detail"], "pending");
+        Ok(())
+    }
+
+    #[test]
+    fn late_subscription_result_cannot_overwrite_a_replacement() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::open(root.path().into())?;
+        let id = store::id();
+        let mut manager = Manager::new(store, mpsc::channel().0, PathBuf::new())?;
+        manager.store.db.execute(
+            "INSERT INTO sources VALUES(?, 'mock', 1, 0, 'first')",
+            [&id],
+        )?;
+        let update = sources::PreparedSource::prepare(
+            &activity::open_reader(root.path())?,
+            "source",
+            &json!({"id":id,"name":"mock","yaml":"{name: test, type: http, server: localhost, port: 8000}"}),
+        )?;
+        manager
+            .store
+            .db
+            .execute("UPDATE sources SET secret='second' WHERE id=?", [&id])?;
+        let error = manager.apply_source(update).unwrap_err();
+        assert!(error.to_string().contains("来源已被更新"));
+        assert_eq!(manager.store.source_secret(&id)?.as_deref(), Some("second"));
+        Ok(())
+    }
+
     fn check_entry_isolation(m: &Manager, k: &str, receipts: &Path) -> Result<()> {
         let live = &m.live[k];
         let core = m.core.as_ref().unwrap();
@@ -1112,7 +1132,11 @@ with socket.socket(socket.AF_UNIX) as s:
             )?;
             assert!(!m.live[k].paused);
             m.sampled = Instant::now() - Duration::from_secs(11);
-            m.tick()?;
+            let Update::Metrics(metrics) = m.tick()? else {
+                bail!("采样未生成增量更新")
+            };
+            assert_eq!(metrics.as_object().unwrap().len(), 5);
+            assert_eq!(metrics[k], m.live[k].stats);
             assert!(m.live[k].stats["memory"].as_f64().unwrap() > 10.);
             m.core.as_mut().unwrap().child.kill()?;
             m.core.as_mut().unwrap().child.wait()?;

@@ -19,10 +19,15 @@ mod store;
 mod supervisor;
 
 use fs2::FileExt;
-use manager::Manager as Harbor;
+use manager::{
+    activity::{open_reader, Activity},
+    sources::PreparedSource,
+    Manager as Harbor, Update,
+};
 use serde_json::Value;
 use std::{
-    fs::{self, File},
+    fs::File,
+    os::unix::fs::OpenOptionsExt,
     sync::{mpsc, Arc, Mutex},
     time::Duration,
 };
@@ -49,61 +54,128 @@ async fn operate(
     }
     let state = app.state::<Shared>().inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        // Keep supervision and stopping other sessions responsive during large downloads.
-        let result = (|| -> anyhow::Result<Value> {
-            if matches!(op.as_str(), "start" | "switch" | "geo" | "firefox") {
-                let (root, auto, missing_firefox) = {
-                    let m = state.lock().map_err(|_| anyhow::anyhow!("管理器不可用"))?;
-                    let auto = if matches!(op.as_str(), "start" | "switch") {
-                        let p = m.store.profile(manager::field(&payload, "id")?)?;
-                        p.auto || payload["decision"] == "update"
-                    } else {
-                        false
-                    };
-                    (
-                        m.store.root.clone(),
-                        auto,
-                        !runtime::firefox(&m.store).is_file(),
-                    )
-                };
-                let downloads = app.state::<Downloads>();
-                let _serial = downloads
-                    .0
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("运行时安装器不可用"))?;
-                if op == "geo" || (auto && !root.join("runtime/city.mmdb").is_file()) {
-                    let _ = app.emit("harbor-phase", "正在下载并校验离线城市库");
-                    runtime::install_geo(&root)?;
-                }
-                if op == "firefox" || (op != "geo" && missing_firefox) {
-                    let _ = app.emit("harbor-phase", "正在安装并验证 Firefox");
-                    runtime::install_firefox(&root)?;
-                }
-                if op == "firefox" {
-                    state
-                        .lock()
-                        .map_err(|_| anyhow::anyhow!("管理器不可用"))?
-                        .store
-                        .setting_set("firefox-runtime", "managed")?;
-                }
-                if matches!(op.as_str(), "geo" | "firefox") {
-                    return Ok(serde_json::json!({"ok":true}));
-                }
-            }
-            state
-                .lock()
-                .map_err(|_| anyhow::anyhow!("管理器不可用"))?
-                .act(&op, payload)
-        })()
-        .map_err(|e| e.to_string());
-        if !matches!(op.as_str(), "snapshot" | "metrics" | "history") {
+        let read_only = matches!(op.as_str(), "snapshot" | "history" | "metrics");
+        let result = if read_only {
+            app.state::<Activity>().read(&op, &payload)
+        } else {
+            let result = mutate(&app, &state, &op, payload);
             let _ = app.emit("harbor-updated", ());
-        }
-        result
+            result
+        };
+        result.map_err(|e| e.to_string())
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|_| "后台任务未能完成".to_string())?
 }
+
+fn lock_manager(state: &Shared) -> anyhow::Result<std::sync::MutexGuard<'_, Harbor>> {
+    state.lock().map_err(|_| anyhow::anyhow!("管理器不可用"))
+}
+
+fn prepare_runtime(
+    app: &AppHandle,
+    state: &Shared,
+    op: &str,
+    payload: &Value,
+) -> anyhow::Result<()> {
+    let reader = open_reader(&app.path().app_data_dir()?)?;
+    let auto = matches!(op, "start" | "switch")
+        && (reader.profile(manager::field(payload, "id")?)?.auto
+            || payload["decision"] == "update");
+    let city = reader.root.join("runtime/city.mmdb");
+    if matches!(op, "start" | "switch")
+        && (!auto || city.is_file())
+        && runtime::firefox(&reader)?.is_file()
+    {
+        return Ok(());
+    }
+    // Recheck the paths once serialized. Another start may have finished installing.
+    let downloads = app.state::<Downloads>();
+    let _serial = downloads
+        .0
+        .lock()
+        .map_err(|_| anyhow::anyhow!("运行时安装器不可用"))?;
+    if op == "geo" || (auto && !city.is_file()) {
+        let _ = app.emit("harbor-phase", "正在下载并校验离线城市库");
+        runtime::install_geo(&reader.root)?;
+    }
+    if op == "firefox" || (op != "geo" && !runtime::firefox(&reader)?.is_file()) {
+        let _ = app.emit("harbor-phase", "正在安装并验证 Firefox");
+        runtime::install_firefox(&reader.root)?;
+    }
+    if op == "firefox" {
+        lock_manager(state)?
+            .store
+            .setting_set("firefox-runtime", "managed")?;
+    }
+    Ok(())
+}
+
+fn mutate(app: &AppHandle, state: &Shared, op: &str, payload: Value) -> anyhow::Result<Value> {
+    if matches!(op, "start" | "switch" | "geo" | "firefox") {
+        prepare_runtime(app, state, op, &payload)?;
+        if matches!(op, "geo" | "firefox") {
+            return Ok(serde_json::json!({"ok":true}));
+        }
+    }
+    // Slow subscription downloads must not serialize reads, process exits or stops.
+    let source = if matches!(op, "source" | "refresh" | "removeSource") {
+        let reader = open_reader(&app.path().app_data_dir()?)?;
+        Some(PreparedSource::prepare(&reader, op, &payload)?)
+    } else {
+        None
+    };
+    let mut manager = lock_manager(state)?;
+    let result = match source {
+        Some(update) => manager.apply_source(update),
+        None => manager.act(op, payload),
+    };
+    // A failed transition can also change session state.
+    app.state::<Activity>().publish(&manager);
+    manager.wake_monitor();
+    result
+}
+
+fn monitor(app: AppHandle, state: std::sync::Weak<Mutex<Harbor>>, rx: mpsc::Receiver<()>) {
+    let mut delay = Duration::ZERO;
+    loop {
+        match rx.recv_timeout(delay) {
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Ok(()) => {
+                rx.try_iter().take(64).for_each(drop);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        let Some(shared) = state.upgrade() else { break };
+        let Ok(mut manager) = shared.lock() else {
+            break;
+        };
+        let result = manager.tick();
+        delay = if result.is_err() {
+            Duration::from_secs(5)
+        } else {
+            manager.next_wait().max(Duration::from_millis(50))
+        };
+        if !matches!(result, Ok(Update::None)) {
+            app.state::<Activity>().publish(&manager);
+        }
+        drop(manager);
+        match result {
+            Ok(Update::Metrics(metrics)) => {
+                let _ = app.emit("harbor-metrics", metrics);
+            }
+            Ok(Update::State) => {
+                let _ = app.emit("harbor-updated", ());
+            }
+            Ok(Update::None) => {}
+            Err(_) => {
+                eprintln!("后台维护未完成，将重试");
+                let _ = app.emit("harbor-updated", ());
+            }
+        }
+    }
+}
+
 fn show(app: &AppHandle) -> tauri::Result<()> {
     if let Some(w) = app.get_webview_window("main") {
         w.unminimize()?;
@@ -130,47 +202,45 @@ fn main() {
         .invoke_handler(tauri::generate_handler![operate])
         .setup(|app| {
             let root = app.path().app_data_dir()?;
-            fs::create_dir_all(&root)?;
+            store::private_directory(&root)?;
             let lock = File::options()
                 .create(true)
                 .truncate(false)
                 .read(true)
                 .write(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
                 .open(root.join("manager.lock"))?;
             lock.try_lock_exclusive()
                 .map_err(|_| std::io::Error::other("应用已运行，请从菜单栏打开"))?;
             app.manage(Instance { _file: lock });
             let (tx, rx) = mpsc::channel();
-            let state = Arc::new(Mutex::new(Harbor::new(
-                store::Store::open(root)?,
-                tx,
-                runtime::engine()?,
-            )?));
+            let mut manager =
+                Harbor::new(store::Store::open(root.clone())?, tx, runtime::engine()?)?;
             let phase_handle = app.handle().clone();
-            state.lock().unwrap().phase = Box::new(move |_, message| {
+            manager.phase = Box::new(move |_, message| {
                 let _ = phase_handle.emit("harbor-phase", message);
             });
             let warning_handle = app.handle().clone();
-            state.lock().unwrap().warn = Box::new(move |message| {
-                if let Some(tray) = warning_handle.tray_by_id("harbor") {
-                    let _ = tray.set_title(Some("网络告警"));
-                    let _ = tray.set_tooltip(Some(format!("Profile Harbor · 最近告警：{message}")));
-                }
-                let _ = warning_handle.emit("harbor-updated", ());
+            manager.warn = Box::new(move |message| {
+                let handle = warning_handle.clone();
+                let tooltip = format!("Profile Harbor · 最近告警：{message}");
+                let _ = warning_handle.run_on_main_thread(move || {
+                    if let Some(tray) = handle.tray_by_id("harbor") {
+                        let _ = tray.set_title(Some("网络告警"));
+                        let _ = tray.set_tooltip(Some(tooltip));
+                    }
+                });
             });
+            app.manage(Activity::new(&root)?);
             app.manage(Downloads(Mutex::new(())));
+            let state = Arc::new(Mutex::new(manager));
             app.manage(state.clone());
             let handle = app.handle().clone();
             let weak = Arc::downgrade(&state);
-            std::thread::spawn(move || loop {
-                let _ = rx.recv_timeout(Duration::from_secs(10));
-                let Some(shared) = weak.upgrade() else { break };
-                if let Ok(mut m) = shared.lock() {
-                    if m.tick().unwrap_or(false) {
-                        let _ = handle.emit("harbor-updated", ());
-                    }
-                };
-            });
+            std::thread::Builder::new()
+                .name("harbor-monitor".into())
+                .spawn(move || monitor(handle, weak, rx))?;
             let open = MenuItem::with_id(app, "open", "打开 Profile Harbor", true, None::<&str>)?;
             let quit =
                 MenuItem::with_id(app, "quit", "停止所有 Profile 并退出", true, None::<&str>)?;

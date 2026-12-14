@@ -17,7 +17,10 @@ const states = {
   Error: "需处理",
   Paused: "已断网",
 };
-let nodesById = new Map();
+const nodesById = new Map();
+const nodesBySource = new Map();
+const profilesById = new Map();
+const sourcesById = new Map();
 let state,
   view = "profiles",
   activity = "launches",
@@ -30,18 +33,17 @@ const recordTime = new Intl.DateTimeFormat("zh-CN", {
   month: "short", day: "numeric", hour: "2-digit", minute: "2-digit",
 });
 const time = (epoch) => epoch ? recordTime.format(epoch * 1000) : "—";
+const historyActions = new Set(["profileHistory", "reloadHistory", "launches", "metrics", "events"]);
+
+function setBusy(value) {
+  busy = value;
+  for (const control of document.querySelectorAll("main button[data-action]")) {
+    if (!historyActions.has(control.dataset.action)) control.disabled = value;
+  }
+}
 function button(action, label, id = "", cls = "") {
-  return (
-    '<button type="button" data-action="' +
-    e(action) +
-    '" data-id="' +
-    e(id) +
-    '" class="' +
-    e(cls) +
-    '">' +
-    e(label) +
-    "</button>"
-  );
+  const disabled = busy && !historyActions.has(action) ? " disabled" : "";
+  return `<button type="button" data-action="${e(action)}" data-id="${e(id)}" class="${e(cls)}"${disabled}>${e(label)}</button>`;
 }
 function input(key, label, value = "", type = "text", extra = "") {
   return (
@@ -75,11 +77,8 @@ function options(rows, id) {
 function nodeOptions(id) {
   return options(
     state.nodes.map((n) => ({
-      ...n,
-      name:
-        n.name +
-        " · " +
-        (state.sources.find((s) => s.id === n.source)?.name || ""),
+      id: n.id,
+      name: n.name + " · " + (sourcesById.get(n.source)?.name || ""),
     })),
     id,
   );
@@ -89,8 +88,16 @@ function notice(text = "", bad = false) {
   $("notice").hidden = !text;
   $("notice").classList.toggle("bad", bad);
 }
+function closeModal() {
+  $("dialog").close();
+  // Discard credentials, imported YAML, file handles, and callbacks together.
+  $("form").reset();
+  $("fields").replaceChildren();
+  $("formError").textContent = "";
+  submitAction = cancelAction = null;
+}
 function modal(title, fields, submit, fn, cancelFn) {
-  if ($("dialog").open) $("dialog").close();
+  if ($("dialog").open) closeModal();
   $("dialogTitle").textContent = title;
   $("fields").innerHTML = fields;
   $("submit").textContent = submit;
@@ -103,9 +110,17 @@ function modal(title, fields, submit, fn, cancelFn) {
 async function cancelModal() {
   if (busy) return;
   const fn = cancelAction;
-  cancelAction = null;
-  $("dialog").close();
-  if (fn) await fn();
+  closeModal();
+  if (!fn) return;
+  setBusy(true);
+  try {
+    await fn();
+  } catch (err) {
+    notice(String(err), true);
+  } finally {
+    setBusy(false);
+    refreshIfIdle();
+  }
 }
 $("cancel").onclick = cancelModal;
 $("dismiss").onclick = cancelModal;
@@ -115,33 +130,43 @@ $("dialog").oncancel = (ev) => {
 };
 $("form").onsubmit = async (ev) => {
   ev.preventDefault();
-  if (busy) return;
+  if (busy || $("submit").disabled || !submitAction) return;
   const fn = submitAction;
-  const data = Object.fromEntries(new FormData(ev.target));
-  busy = true;
+  setBusy(true);
+  const label = $("submit").textContent;
+  $("submit").textContent = "处理中…";
+  $("dismiss").disabled = $("cancel").disabled = true;
+  $("fields").inert = true;
   $("submit").disabled = true;
   $("formError").hidden = true;
   try {
-    const after = await fn(data);
-    $("dialog").close();
-    cancelAction = null;
-    await sync();
+    const after = await fn(Object.fromEntries(new FormData(ev.target)));
+    closeModal();
     if (typeof after === "function") after();
+    await sync();
   } catch (err) {
     $("formError").textContent = String(err);
     $("formError").hidden = false;
   } finally {
-    busy = false;
+    setBusy(false);
+    if (fn === submitAction) $("submit").textContent = label;
+    $("dismiss").disabled = $("cancel").disabled = false;
+    $("fields").inert = false;
     refreshIfIdle();
     $("submit").disabled = false;
   }
 };
 let historyProfile = "", historyData = null, historyError = "";
-let historyRequest = 0, snapshotRequest = 0;
+let historyRequest = 0;
+let historyLoading = false;
+let snapshotTask = null;
 let pendingUpdate = false;
+let pendingMetrics = null;
+let refreshScheduled = false;
 
 async function loadHistory(reset = false) {
   const request = ++historyRequest;
+  historyLoading = true;
   if (reset) {
     historyData = null;
     historyError = "";
@@ -157,21 +182,70 @@ async function loadHistory(reset = false) {
   } catch (err) {
     if (request !== historyRequest || view !== "history") return;
     historyError = String(err);
+  } finally {
+    if (request === historyRequest) {
+      historyLoading = false;
+      refreshIfIdle();
+    }
   }
   draw();
 }
 
-async function sync() {
-  pendingUpdate = false;
-  const request = ++snapshotRequest;
-  const next = await invoke("snapshot", { includeHistory: false });
-  if (request !== snapshotRequest) return;
-  state = next;
-  nodesById = new Map(state.nodes.map((node) => [node.id, node]));
-  const removed = historyProfile && !state.profiles.some((p) => p.id === historyProfile);
+async function readSnapshot() {
+  state = await invoke("snapshot", { includeHistory: false });
+  profilesById.clear();
+  for (const profile of state.profiles) profilesById.set(profile.id, profile);
+  sourcesById.clear();
+  nodesBySource.clear();
+  for (const source of state.sources) {
+    sourcesById.set(source.id, source);
+    nodesBySource.set(source.id, []);
+  }
+  nodesById.clear();
+  for (const node of state.nodes) {
+    nodesById.set(node.id, node);
+    nodesBySource.get(node.source)?.push(node);
+  }
+  const removed = historyProfile && !profilesById.has(historyProfile);
   if (removed) historyProfile = "";
   if (view === "history") await loadHistory(Boolean(removed));
   else draw();
+}
+
+async function sync() {
+  // A mutation that finished during a background read needs a newer snapshot.
+  if (snapshotTask) await snapshotTask;
+  pendingUpdate = false;
+  pendingMetrics = null;
+  snapshotTask = readSnapshot().catch((err) => notice(String(err), true));
+  try {
+    await snapshotTask;
+  } finally {
+    snapshotTask = null;
+    refreshIfIdle();
+  }
+}
+
+function formatMetrics(metrics) {
+  const tabs = metrics.tabs == null ? "" : " · " + metrics.tabs + " 个标签页";
+  return Math.round(metrics.memory) + " MB · CPU " + metrics.cpu.toFixed(1) + "%" + tabs;
+}
+
+function updateMetrics(samples) {
+  for (const [id, metrics] of Object.entries(samples)) {
+    const profile = profilesById.get(id);
+    if (profile?.metrics) profile.metrics = metrics;
+  }
+  if (view === "profiles") {
+    for (const el of document.querySelectorAll(".profile-metrics")) {
+      const metrics = samples[el.dataset.profile];
+      if (!metrics) continue;
+      const label = formatMetrics(metrics);
+      if (el.textContent !== label) el.textContent = label;
+    }
+  } else if (view === "history" && activity === "metrics") {
+    if (!historyProfile || samples[historyProfile]) loadHistory();
+  }
 }
 function empty(title, description, action, label) {
   return (
@@ -234,7 +308,7 @@ function profileCards() {
         <div><dt>${ipLabel}</dt><dd${p.ip ? "" : ' class="pending"'}>${p.ip ? e(p.ip).replaceAll(":", ":<wbr>") : "待启动校验"}</dd></div>
         <div><dt>${zoneLabel}</dt><dd${zone ? "" : ' class="pending"'}>${e(zone || "待出口校验")}</dd></div>
       </dl>
-      ${p.metrics ? '<small class="profile-metrics">' + e(Math.round(p.metrics.memory)) + ' MB · CPU ' + e(p.metrics.cpu.toFixed(1)) + '%' + (p.metrics.tabs == null ? '' : ' · ' + e(p.metrics.tabs) + ' 个标签页') + '</small>' : ""}
+      ${p.metrics ? '<small class="profile-metrics" data-profile="' + e(p.id) + '">' + e(formatMetrics(p.metrics)) + '</small>' : ""}
       ${p.error ? '<p class="error">' + e(p.error) + "</p>" : ""}
     </article>`;
   }).join("");
@@ -264,7 +338,7 @@ function nodesPage() {
     );
   return state.sources
     .map((s) => {
-      const nodes = state.nodes.filter((n) => n.source === s.id);
+      const nodes = nodesBySource.get(s.id);
       return (
         '<article class="panel"><div class="row"><div><h3>' +
         e(s.name) +
@@ -279,21 +353,21 @@ function nodesPage() {
           ? button("refresh", "刷新订阅", s.id)
           : button("replace", "更新节点", s.id)) +
         button("removeSource", "移除", s.id, "danger") +
-        `</div></div><details data-source="${e(s.id)}"><summary>查看节点</summary><div class="scroll"><table><thead><tr><th scope="col">节点</th><th scope="col">协议</th></tr></thead><tbody>` +
-        nodes
-          .map(
-            (n) =>
-              "<tr><td>" +
-              e(n.name) +
-              "</td><td>" +
-              e(n.kind.toUpperCase()) +
-              "</td></tr>",
-          )
-          .join("") +
-        "</tbody></table></div></details></article>"
+        `</div></div><details data-source="${e(s.id)}"><summary>查看节点</summary><div class="scroll"></div></details></article>`
       );
     })
     .join("");
+}
+function expandSource(details) {
+  const container = details.querySelector(".scroll");
+  if (container.childElementCount) return;
+  const nodes = nodesBySource.get(details.dataset.source);
+  if (!nodes) return;
+  const rows = nodes.map((node) =>
+    `<tr><td>${e(node.name)}</td><td>${e(node.kind.toUpperCase())}</td></tr>`
+  ).join("");
+  container.innerHTML = '<table><thead><tr><th scope="col">节点</th><th scope="col">协议</th></tr></thead><tbody>' +
+    rows + '</tbody></table>';
 }
 function historyPage() {
   const launch = activity === "launches";
@@ -302,7 +376,7 @@ function historyPage() {
     tabs.map(([key, label]) => `<button type="button" data-action="${key}" aria-pressed="${activity === key}">${label}</button>`).join("") +
     '</div><label class="history-filter"><span>配置文件</span><select id="historyProfile"><option value="">全部配置文件</option>' +
     options(state.profiles, historyProfile) + '</select></label></div>';
-  if (historyError) return html + '<p role="alert" class="error">' + e(historyError) + '</p>' + button("reloadHistory", "重试");
+  if (historyError) return html + '<p role="alert" class="error">' + e(historyError) + '</p>';
   if (historyData === null) return html + '<p role="status" class="muted">正在读取记录…</p>';
   if (activity === "metrics") {
     const report = historyData;
@@ -325,7 +399,7 @@ function historyPage() {
             "<tr>" +
             [
               time(r.ts),
-              state.profiles.find((p) => p.id === r.profile)?.name || "已移除",
+              profilesById.get(r.profile)?.name || "已移除",
               Math.round(r.memory_mb) + " MB",
               r.cpu.toFixed(1) + "%",
               r.tabs ?? "—",
@@ -354,7 +428,7 @@ function historyPage() {
     rows
       .map((row) => {
         const name =
-          state.profiles.find((p) => p.id === row.profile)?.name ||
+          profilesById.get(row.profile)?.name ||
           (row.profile ? "已移除的 Profile" : "管理器");
         const cells = launch
           ? [
@@ -394,6 +468,8 @@ function trashPanel() {
   );
 }
 function runtimePage() {
+  // Paths and query parameters of custom echo services can contain API keys.
+  const echoOrigin = URL.canParse(state.echo) ? new URL(state.echo).origin : "地址无效";
   return `<section class="settings-section">
     <h2>浏览器与地理位置库</h2><div class="panel">
       <div class="row"><div>Firefox<small>${e(state.firefox ? state.firefoxPath : "尚未安装")}</small></div>
@@ -402,7 +478,7 @@ function runtimePage() {
         ${button("geo", state.geo ? "重新下载" : "下载城市库")}</div>
     </div></section>
     <section class="settings-section"><h2>出口校验</h2><div class="panel">
-      <div class="row"><div>主回显服务<small><code>${e(state.echo)}</code></small></div>${button("settings", "编辑回显地址")}</div>
+      <div class="row"><div>主回显服务<small><code>${e(echoOrigin)}</code></small></div>${button("settings", "编辑回显地址")}</div>
     </div><p class="hint">启动和切换节点时校验出口，运行中每 60 秒内复核一次。出口改变或复核失败时，此配置会断网。</p></section>
     <section class="settings-section"><h2>Firefox 网络设置</h2><div class="panel">
       <div class="row"><div>域名解析<small>由所选代理解析。已关闭 Firefox 安全 DNS 和 DNS 预取。</small></div></div>
@@ -453,7 +529,9 @@ function draw() {
       ? button("new", "＋ 新建配置文件", "", "primary")
       : view === "nodes"
         ? button("addSource", "＋ 添加来源", "", "primary")
-        : "";
+        : view === "history"
+          ? button("reloadHistory", historyError ? "重试" : "刷新记录")
+          : "";
   const expanded = new Set(Array.from(document.querySelectorAll(".more[open]"), (menu) => menu.dataset.profile));
   const openSources = new Set(Array.from(document.querySelectorAll("details[data-source][open]"), (item) => item.dataset.source));
   if (view === "profiles" && state.profiles.length && $("search") && document.activeElement === $("search")) {
@@ -598,7 +676,9 @@ function editProfile(p) {
       $("localPreview").textContent = err.message;
     }
   };
-  $("manual").oninput = preview;
+  $("manual").oninput = (ev) => {
+    if (ev.target.name !== "lat" && ev.target.name !== "lng") preview();
+  };
   $("mode").onchange = () => { change(); preview(); };
   change();
   preview();
@@ -643,6 +723,9 @@ function sourceForm(existing) {
   );
   function change() {
     const mode = $("sourceMode").value;
+    $("submit").disabled = false;
+    $("formError").textContent = "";
+    $("formError").hidden = true;
     $("sourceFields").innerHTML =
       mode === "url"
         ? input(
@@ -675,19 +758,38 @@ function sourceForm(existing) {
               'autocomplete="new-password"',
             ) +
             '</div><label><span><input type="checkbox" name="tls" class="check"> 使用 TLS 连接代理</span></label>';
-    if ($("yamlFile"))
-      $("yamlFile").onchange = async (ev) => {
-        const f = ev.target.files[0];
-        if (f && f.size <= 8388608) $("yaml").value = await f.text();
-        else {
-          $("formError").textContent = "请选择小于 8 MB 的 YAML 文件";
-          $("formError").hidden = false;
-        }
-      };
+    if ($("yamlFile")) $("yamlFile").onchange = readYamlFile;
   }
   if (existing) $("sourceMode").value = "yaml";
   $("sourceMode").onchange = change;
   change();
+}
+async function readYamlFile(ev) {
+  const input = ev.target;
+  const file = input.files[0];
+  const yaml = $("yaml");
+  // A selection can be superseded or its dialog replaced while file.text() runs.
+  const isCurrent = () => input.isConnected && input.files[0] === file;
+  $("formError").hidden = true;
+  $("submit").disabled = true;
+  yaml.readOnly = true;
+  try {
+    if (!file) return;
+    yaml.value = "";
+    if (file.size > 8 * 1024 * 1024) throw Error("请选择不超过 8 MB 的 YAML 文件。");
+    const text = await file.text();
+    if (isCurrent()) yaml.value = text;
+  } catch (err) {
+    if (isCurrent()) {
+      $("formError").textContent = err.message || "读取 YAML 文件失败。";
+      $("formError").hidden = false;
+    }
+  } finally {
+    if (isCurrent()) {
+      $("submit").disabled = false;
+      yaml.readOnly = false;
+    }
+  }
 }
 function regionDialog(r, op, payload) {
   modal(
@@ -718,7 +820,7 @@ function regionDialog(r, op, payload) {
   );
 }
 async function run(op, payload, msg) {
-  busy = true;
+  setBusy(true);
   notice(msg + "…");
   try {
     const res = await invoke(op, payload);
@@ -731,7 +833,7 @@ async function run(op, payload, msg) {
     notice(String(err), true);
     await sync();
   } finally {
-    busy = false;
+    setBusy(false);
     refreshIfIdle();
   }
 }
@@ -754,13 +856,15 @@ document.addEventListener("click", async (ev) => {
   const b = ev.target.closest("button");
   const menu = document.querySelector(".more[open]");
   if (menu && (b || !menu.contains(ev.target))) menu.open = false;
-  if (!b) return;
+  if (!b || $("dialog").open) return;
   if (b.dataset.nav) {
-    if (busy) return;
     view = b.dataset.nav;
-    notice();
+    if (!busy) notice();
     if (view === "history") await loadHistory(true);
-    else draw();
+    else {
+      historyData = null;
+      draw();
+    }
     return;
   }
   if (b.dataset.scope) {
@@ -771,16 +875,16 @@ document.addEventListener("click", async (ev) => {
   }
   const a = b.dataset.action,
     id = b.dataset.id;
-  if (!a || busy || !state) return;
-  const p = state.profiles.find((p) => p.id === id),
-    s = state.sources.find((s) => s.id === id);
+  if (!a || !state || (busy && !historyActions.has(a))) return;
+  const p = profilesById.get(id),
+    s = sourcesById.get(id);
   if (a === "new" || a === "edit") return editProfile(p);
   if (a === "addSource" || a === "replace") return sourceForm(s);
   if (a === "profileHistory") {
     historyProfile = id;
     activity = "launches";
     view = "history";
-    notice();
+    if (!busy) notice();
     await loadHistory(true);
     return;
   }
@@ -851,14 +955,31 @@ document.addEventListener("click", async (ev) => {
     }[a] || "正在处理",
   );
 });
-function refreshIfIdle() {
-  if (pendingUpdate && !busy && !$("dialog").open && !document.querySelector(".more[open]")) {
-    sync().catch((err) => notice(String(err), true));
-  }
+function canRefresh() {
+  if (document.hidden || snapshotTask || $("dialog").open) return false;
+  if (!pendingUpdate && (!pendingMetrics || (historyLoading && view === "history"))) return false;
+  return !document.querySelector(".more[open]");
 }
+function refreshIfIdle() {
+  if (refreshScheduled || !canRefresh()) return;
+  refreshScheduled = true;
+  requestAnimationFrame(() => {
+    refreshScheduled = false;
+    if (!canRefresh()) return;
+    if (pendingUpdate) {
+      sync();
+    } else {
+      const samples = pendingMetrics;
+      pendingMetrics = null;
+      updateMetrics(samples);
+    }
+  });
+}
+document.addEventListener("visibilitychange", refreshIfIdle);
 $("dialog").addEventListener("close", refreshIfIdle);
 document.addEventListener("toggle", (ev) => {
   if (ev.target.matches(".more") && !ev.target.open) refreshIfIdle();
+  if (ev.target.matches("details[data-source]") && ev.target.open) expandSource(ev.target);
 }, true);
 (async () => {
   try {
@@ -867,6 +988,10 @@ document.addEventListener("toggle", (ev) => {
     });
     await window.__TAURI__.event.listen("harbor-updated", () => {
       pendingUpdate = true;
+      refreshIfIdle();
+    });
+    await window.__TAURI__.event.listen("harbor-metrics", (ev) => {
+      pendingMetrics = ev.payload;
       refreshIfIdle();
     });
     await sync();

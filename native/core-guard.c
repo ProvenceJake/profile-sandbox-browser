@@ -1,18 +1,49 @@
 #include <errno.h>
-#include <fcntl.h>
 #include <libproc.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdint.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <sys/event.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 static int same_process(pid_t pid, uint64_t start) {
     struct rusage_info_v0 info;
     return proc_pid_rusage(pid, RUSAGE_INFO_V0, (rusage_info_t *)&info) == 0
         && info.ri_proc_start_abstime == start;
+}
+
+static int watch_exit(pid_t pid) {
+    int queue = kqueue();
+    if (queue < 0) return -1;
+    struct kevent event;
+    EV_SET(&event, pid, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
+    if (kevent(queue, &event, 1, NULL, 0, NULL) < 0) {
+        close(queue);
+        return -1;
+    }
+    return queue;
+}
+
+static void terminate_process(pid_t pid, uint64_t start) {
+    if (!same_process(pid, start)) return;
+    int queue = watch_exit(pid);
+    if (same_process(pid, start) && kill(pid, SIGTERM) == 0) {
+        // Wait for kernel notification instead of waking up every 25 ms.
+        struct pollfd descriptor = {.fd = queue, .events = POLLIN};
+        if (queue >= 0 && poll(&descriptor, 1, 1000) > 0 && (descriptor.revents & POLLIN)) {
+            close(queue);
+            return;
+        }
+        if (queue < 0) {
+            struct timespec grace = {.tv_sec = 1};
+            nanosleep(&grace, NULL);
+        }
+        if (same_process(pid, start)) kill(pid, SIGKILL);
+    }
+    if (queue >= 0) close(queue);
 }
 
 int main(int argc, char **argv) {
@@ -26,9 +57,8 @@ int main(int argc, char **argv) {
     if (argc == 4) {
         pid_t parent = getppid();
         if (parent <= 1 || lstat(argv[3], &entry) || !S_ISSOCK(entry.st_mode)) return 2;
-        queue = kqueue();
-        EV_SET(&event, parent, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
-        if (queue < 0 || kevent(queue, &event, 1, NULL, 0, NULL) < 0) return 2;
+        queue = watch_exit(parent);
+        if (queue < 0) return 2;
     }
     if (write(STDOUT_FILENO, "R", 1) != 1) return 2;
     close(STDOUT_FILENO);
@@ -48,12 +78,6 @@ int main(int argc, char **argv) {
         }
         close(queue);
     }
-    if (!same_process(pid, start)) return 0;
-    (void)kill(pid, SIGTERM);
-    for (int i = 0; i < 40; ++i) {
-        usleep(25000);
-        if (!same_process(pid, start)) return 0;
-    }
-    if (same_process(pid, start)) kill(pid, SIGKILL);
+    terminate_process(pid, start);
     return 0;
 }

@@ -1,5 +1,6 @@
 use crate::store::{checked_url, Environment, Store};
 use anyhow::{anyhow, ensure, Context, Result};
+use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
@@ -17,7 +18,7 @@ pub const IPIFY: &str = "https://api64.ipify.org";
 pub const FIREFOX_VERSION: &str = "161.0.1";
 const SYSTEM_FIREFOX: &str = "/Applications/Firefox.app/Contents/MacOS/firefox";
 const FIREFOX_REL: &str = "Firefox.app/Contents/MacOS/firefox";
-pub fn firefox(store: &Store) -> PathBuf {
+pub fn firefox(store: &Store) -> Result<PathBuf> {
     let installed = store
         .root
         .join("runtime")
@@ -31,11 +32,11 @@ pub fn firefox(store: &Store) -> PathBuf {
         .flatten()
         .find(|p| p.is_file());
     if installed.is_file()
-        && (system.is_none() || store.setting("firefox-runtime", "system") == "managed")
+        && (system.is_none() || store.setting("firefox-runtime", "system")? == "managed")
     {
-        installed
+        Ok(installed)
     } else {
-        system.unwrap_or_else(|| SYSTEM_FIREFOX.into())
+        Ok(system.unwrap_or_else(|| SYSTEM_FIREFOX.into()))
     }
 }
 pub fn engine() -> Result<PathBuf> {
@@ -51,13 +52,23 @@ fn fetch(url: &str, digest: &str, dir: &Path, max: u64) -> Result<tempfile::Name
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(300))
         .build()?;
-    let mut reader = client.get(url).send()?.error_for_status()?;
+    let mut reader = client
+        .get(url)
+        .send()
+        .map_err(|_| anyhow!("运行时下载连接失败"))?;
+    ensure!(
+        reader.status() == reqwest::StatusCode::OK,
+        "运行时下载失败（HTTP {}）",
+        reader.status().as_u16()
+    );
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     let mut hasher = Sha256::new();
     let mut buffer = [0; 65536];
     let mut count = 0;
     loop {
-        let n = reader.read(&mut buffer)?;
+        let n = reader
+            .read(&mut buffer)
+            .map_err(|_| anyhow!("运行时下载中断"))?;
         if n == 0 {
             break;
         }
@@ -174,23 +185,77 @@ pub fn verify_firefox(binary: &Path) -> Result<String> {
 pub fn version(v: &str) -> Result<Vec<u32>> {
     v.split('.').map(|s| Ok(s.parse()?)).collect()
 }
+
+// Reading one byte beyond the cap distinguishes a complete response from a
+// truncated prefix that happens to contain a valid address or JSON document.
+pub(crate) fn read_response(
+    status: reqwest::StatusCode,
+    reader: impl Read,
+    limit: usize,
+) -> Result<Vec<u8>> {
+    ensure!(
+        status == reqwest::StatusCode::OK,
+        "服务响应异常（HTTP {}）",
+        status.as_u16()
+    );
+    let mut bytes = Vec::new();
+    reader
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| anyhow!("服务响应读取失败"))?;
+    ensure!(bytes.len() <= limit, "服务响应过大");
+    Ok(bytes)
+}
+
+#[derive(Deserialize)]
+struct Echo {
+    ip: String,
+    // Some JSON providers use "loc" for coordinates, not a country code.
+    #[serde(default)]
+    country: Option<String>,
+}
+
+fn parse_echo(raw: &str) -> Result<Echo> {
+    let text = raw.trim();
+    if text.starts_with('{') {
+        // Typed deserialization rejects repeated keys instead of silently
+        // accepting the last IP or country in the response.
+        return serde_json::from_str(text).map_err(|_| anyhow!("回显 JSON 格式无效"));
+    }
+    if !text.contains('=') {
+        return Ok(Echo {
+            ip: text.into(),
+            country: None,
+        });
+    }
+    let mut ip = None;
+    let mut country = None;
+    for line in text.lines().map(str::trim).filter(|s| !s.is_empty()) {
+        let (key, value) = line.split_once('=').context("回显格式无效")?;
+        match key.trim() {
+            "ip" => ensure!(ip.replace(value).is_none(), "回显中包含多个 IP"),
+            "loc" | "country" => ensure!(country.replace(value).is_none(), "回显中包含多个地区"),
+            _ => {}
+        }
+    }
+    Ok(Echo {
+        ip: ip.context("回显缺少 IP")?.into(),
+        country: country.map(str::to_owned),
+    })
+}
+
 pub fn extract(raw: &str) -> Result<(IpAddr, String)> {
-    let trimmed = raw.trim();
-    let obj: Value = serde_json::from_str(trimmed).unwrap_or_default();
-    let addr = raw
-        .lines()
-        .find_map(|s| s.strip_prefix("ip="))
-        .or_else(|| obj.get("ip").and_then(Value::as_str))
-        .unwrap_or(trimmed)
+    let echo = parse_echo(raw)?;
+    let addr = echo
+        .ip
         .trim()
         .parse::<IpAddr>()
         .context("回显未返回有效 IP")?;
-    let cc = raw
-        .lines()
-        .find_map(|s| s.strip_prefix("loc="))
-        .or_else(|| obj["country"].as_str())
-        .unwrap_or("")
-        .trim();
+    let cc = echo.country.as_deref().unwrap_or("").trim();
+    ensure!(
+        cc.is_empty() || (cc.len() == 2 && cc.bytes().all(|b| b.is_ascii_alphabetic())),
+        "回显地区代码无效"
+    );
     let public = match addr {
         IpAddr::V4(v) => {
             let [a, b, c, _] = v.octets();
@@ -210,42 +275,54 @@ pub fn extract(raw: &str) -> Result<(IpAddr, String)> {
         }
     };
     ensure!(public, "回显未返回公网地址");
-    Ok((addr, cc.to_owned()))
+    Ok((addr, cc.to_ascii_uppercase()))
 }
-pub fn verify_exit_with_proxy(
-    store: &Store,
-    proxy: reqwest::Proxy,
-) -> Result<(IpAddr, String, String)> {
-    probe_exit(&echo_urls(store), proxy)
+/// Bind the client to a single verified slot. Every check needs a fresh
+/// connection so a reused keep-alive cannot mask a changed egress address.
+pub struct ExitProbe {
+    client: reqwest::Client,
+    endpoints: Vec<url::Url>,
 }
-pub fn echo_urls(store: &Store) -> [String; 2] {
-    [
-        store.setting("echo", TRACE),
-        store.setting("fallback", IPIFY),
-    ]
-}
-pub fn probe_exit(urls: &[String; 2], proxy: reqwest::Proxy) -> Result<(IpAddr, String, String)> {
-    let client = reqwest::blocking::Client::builder()
-        .no_proxy()
-        .proxy(proxy)
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(5))
-        .build()?;
-    for url in urls {
-        if url.is_empty() {
-            continue;
+
+impl ExitProbe {
+    pub fn new(store: &Store, proxy: reqwest::Proxy) -> Result<Self> {
+        let mut endpoints = vec![checked_url(&store.setting("echo", TRACE)?)?];
+        let fallback = store.setting("fallback", IPIFY)?;
+        if !fallback.is_empty() {
+            endpoints.push(checked_url(&fallback)?);
         }
-        checked_url(url)?;
-        if let Ok(resp) = client.get(url).send().and_then(|r| r.error_for_status()) {
-            let mut body = String::new();
-            if resp.take(16384).read_to_string(&mut body).is_ok() {
-                if let Ok((ip, cc)) = extract(&body) {
-                    return Ok((ip, cc, url.clone()));
-                }
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .proxy(proxy)
+            .pool_max_idle_per_host(0)
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(5))
+            .build()
+            .context("无法创建出口校验客户端")?;
+        Ok(Self { client, endpoints })
+    }
+
+    async fn request(&self, endpoint: &url::Url) -> Result<(IpAddr, String)> {
+        const LIMIT: usize = 16 * 1024;
+        let mut response = self.client.get(endpoint.clone()).send().await?;
+        ensure!(response.status() == reqwest::StatusCode::OK, "回显状态异常");
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            ensure!(chunk.len() <= LIMIT - body.len(), "回显过大");
+            body.extend_from_slice(&chunk);
+        }
+        extract(std::str::from_utf8(&body)?)
+    }
+
+    pub async fn check(&self) -> Result<(IpAddr, String)> {
+        for endpoint in &self.endpoints {
+            if let Ok(result) = self.request(endpoint).await {
+                return Ok(result);
             }
         }
+        // Do not pass reqwest errors containing the endpoint to logs or UI.
+        Err(anyhow!("节点出口校验失败，已阻止浏览器出网"))
     }
-    Err(anyhow!("节点出口校验失败，已阻止浏览器出网"))
 }
 pub fn locate(store: &Store, ip: IpAddr) -> Result<(Environment, String)> {
     let db = maxminddb::Reader::open_mmap(store.root.join("runtime/city.mmdb"))
@@ -283,6 +360,54 @@ pub fn locate(store: &Store, ip: IpAddr) -> Result<(Environment, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn responses_require_complete_successful_bodies() -> Result<()> {
+        use reqwest::StatusCode;
+        let ip = b"8.8.8.8";
+        assert_eq!(read_response(StatusCode::OK, &ip[..], ip.len())?, ip);
+        assert!(read_response(StatusCode::OK, &b"8.8.8.8!"[..], ip.len()).is_err());
+        for status in [
+            StatusCode::FOUND,
+            StatusCode::NOT_MODIFIED,
+            StatusCode::PARTIAL_CONTENT,
+            StatusCode::PROXY_AUTHENTICATION_REQUIRED,
+        ] {
+            assert!(read_response(status, &ip[..], ip.len()).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn exit_echo_must_identify_one_public_address() -> Result<()> {
+        assert_eq!(extract(" 9.9.9.9\n")?, ("9.9.9.9".parse()?, String::new()));
+        assert_eq!(
+            extract("fl=abc\nip=9.9.9.9\nloc=us\n")?,
+            ("9.9.9.9".parse()?, "US".into())
+        );
+        assert_eq!(
+            extract(r#"{"ip":"2606:4700:4700::1111","country":"GB"}"#)?.1,
+            "GB"
+        );
+        assert_eq!(
+            extract(r#"{"ip":"9.9.9.9","country":"GB","loc":"51.5,0.1"}"#)?.1,
+            "GB"
+        );
+        for invalid in [
+            "ip=9.9.9.9\nip=8.8.8.8",
+            "ip=9.9.9.9\nloc=US\nloc=GB",
+            "ip=9.9.9.9\n8.8.8.8",
+            "ip=9.9.9.9\nloc=<token>",
+            r#"{"ip":"8.8.8.8","ip":"9.9.9.9"}"#,
+            r#"{"ip":"8.8.8.8","country":"US","country":"GB"}"#,
+            "127.0.0.1",
+            "::1",
+            "192.0.2.1",
+        ] {
+            assert!(extract(invalid).is_err(), "{invalid}");
+        }
+        Ok(())
+    }
     #[test]
     #[ignore = "requires the pinned Firefox DMG"]
     fn signed_install_image() -> Result<()> {
