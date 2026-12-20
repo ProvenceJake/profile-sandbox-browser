@@ -6,6 +6,7 @@
       language: navigator.language,
       languages: Array.from(navigator.languages),
       dateLocale: date.locale,
+      region: new Intl.Locale(date.locale).maximize().region,
       numberLocale: Intl.NumberFormat().resolvedOptions().locale,
       webRTC: typeof RTCPeerConnection !== 'undefined' || typeof mozRTCPeerConnection !== 'undefined',
     };

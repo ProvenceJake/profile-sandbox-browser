@@ -5,7 +5,7 @@ import {once} from 'node:events';
 const environment = '({zone:Intl.DateTimeFormat().resolvedOptions().timeZone,dateLocale:Intl.DateTimeFormat().resolvedOptions().locale,numberLocale:Intl.NumberFormat().resolvedOptions().locale,language:navigator.language,languages:navigator.languages})';
 const fixtureScript = await readFile(new URL('../tests/fixtures/page.js', import.meta.url), 'utf8');
 
-export async function startFixture(name, trace = 'ip=192.0.2.1\nloc=JP', onBrowserProof) {
+export async function startFixture(name, trace = 'ip=192.0.2.1\nloc=JP', onBrowserProof, onArchiveConnect) {
   const sockets = new Set();
   let mode = "normal";
   let challenges = 0;
@@ -41,6 +41,7 @@ export async function startFixture(name, trace = 'ip=192.0.2.1\nloc=JP', onBrows
   // A local echo tunnel lets the probe test a live connection across a node switch.
   server.on('connect', (request, socket, head) => {
     if(mode === "auth"){challenges++;socket.end('HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm="fixture"\r\nContent-Length: 0\r\n\r\n');return;}
+    if (onArchiveConnect && request.url === 'archive.mozilla.org:443') return onArchiveConnect(socket, head);
     const isHttp = /^(localhost|127\.0\.0\.1|[a-z0-9-]+\.harbor-probe\.invalid):\d+$/.test(request.url);
     if (!isHttp && request.url !== 'probe.invalid:443') return socket.destroy();
     socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');

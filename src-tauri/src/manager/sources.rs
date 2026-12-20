@@ -113,7 +113,7 @@ impl Manager {
             if !self.store.has_node(&profile.node)? {
                 self.end(&key, "绑定节点已从来源移除");
                 self.record_error(&key, &anyhow!("绑定节点已移除，请重新选择"));
-            } else if let Err(error) = self.transition(&key, &profile.node, "", "") {
+            } else if let Err(error) = self.transition(&key, &profile.node, "", "", false) {
                 self.end(&key, "更新后校验失败");
                 self.record_error(&key, &error);
             }

@@ -11,6 +11,8 @@ fn baseline_record(name: &str, value: &serde_json::Value) -> anyhow::Result<()> 
 
 mod browser;
 mod gate;
+mod language;
+mod locale_archive;
 mod manager;
 mod peer;
 mod proxy;
@@ -118,6 +120,17 @@ fn mutate(app: &AppHandle, state: &Shared, op: &str, payload: Value) -> anyhow::
             return Ok(serde_json::json!({"ok":true}));
         }
     }
+    let creation = if op == "save"
+        && payload["prepare"] == true
+        && payload["id"].as_str().unwrap_or("").is_empty()
+    {
+        let profile = lock_manager(state)?.save_profile(&payload)?;
+        let request = serde_json::json!({"id":profile.id});
+        let ready = prepare_runtime(app, state, "start", &request);
+        Some((profile, ready))
+    } else {
+        None
+    };
     // Slow subscription downloads must not serialize reads, process exits or stops.
     let source = if matches!(op, "source" | "refresh" | "removeSource") {
         let reader = open_reader(&app.path().app_data_dir()?)?;
@@ -126,9 +139,12 @@ fn mutate(app: &AppHandle, state: &Shared, op: &str, payload: Value) -> anyhow::
         None
     };
     let mut manager = lock_manager(state)?;
-    let result = match source {
-        Some(update) => manager.apply_source(update),
-        None => manager.act(op, payload),
+    let result = if let Some((profile, ready)) = creation {
+        manager.prepare_created(&profile, ready)
+    } else if let Some(update) = source {
+        manager.apply_source(update)
+    } else {
+        manager.act(op, payload)
     };
     // A failed transition can also change session state.
     app.state::<Activity>().publish(&manager);

@@ -1,6 +1,6 @@
 {
   "name": "profile-harbor",
-  "version": "0.17.1",
+  "version": "0.17.2",
   "private": true,
   "scripts": {
     "test:isolation": "bash scripts/test-isolation.sh",

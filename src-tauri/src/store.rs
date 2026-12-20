@@ -130,7 +130,7 @@ impl Environment {
         Ok(())
     }
 }
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 pub struct Profile {
     pub id: String,
     pub name: String,

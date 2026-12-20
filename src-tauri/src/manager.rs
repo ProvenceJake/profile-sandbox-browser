@@ -1,9 +1,12 @@
 pub mod activity;
+#[cfg(test)]
+mod language_tests;
 pub mod sources;
 
 use crate::{
     browser::Browser,
     gate::Gate,
+    language::Language,
     proxy::{Core, NET, SLOT_COUNT},
     runtime,
     store::{self, Profile, Store},
@@ -32,6 +35,7 @@ pub enum Update {
 
 struct Live {
     browser: Browser,
+    language: Language,
     gate: Gate,
     slot: usize,
     launch: String,
@@ -154,6 +158,64 @@ impl Manager {
         }
         self.store.event(k, &e.to_string());
     }
+    pub fn save_profile(&self, v: &Value) -> Result<Profile> {
+        let key = v["id"].as_str().unwrap_or("");
+        let node = field(v, "node")?;
+        ensure!(self.store.has_node(node)?, "请先添加并选择一个节点");
+        let mut p = if key.is_empty() {
+            Profile {
+                id: store::id(),
+                name: String::new(),
+                node: String::new(),
+                auto: true,
+                env: Default::default(),
+                ip: String::new(),
+                country: String::new(),
+                version: String::new(),
+                expected_ip: None,
+                error: String::new(),
+                used: 0,
+            }
+        } else {
+            self.idle(key)?;
+            self.store.profile(key)?
+        };
+        p.name = store::name(field(v, "name")?)?;
+        p.node = node.into();
+        if let Some(expected) = v["expectedIp"].as_str() {
+            p.expected_ip = if expected.trim().is_empty() {
+                None
+            } else {
+                Some(expected.trim().parse().context("固定出口 IP 无效")?)
+            };
+        }
+        p.auto = v["auto"].as_bool().context("请选择环境模式")?;
+        if !p.auto {
+            p.env = serde_json::from_value(v["env"].clone())?;
+            p.env.validate()?;
+        }
+        p.error.clear();
+        self.store.save(&p)?;
+        Ok(p)
+    }
+
+    // The database and Firefox installers run outside the manager lock.
+    // Never apply a delayed preparation to a profile edited in the meantime.
+    pub fn prepare_created(&mut self, p: &Profile, installed: Result<()>) -> Result<Value> {
+        if self.store.profile(&p.id).as_ref().ok() != Some(p) || self.live.contains_key(&p.id) {
+            return Ok(
+                json!({"ok":true,"id":p.id,"prepared":false,"warning":"配置已更改，已取消本次准备"}),
+            );
+        }
+        match installed.and_then(|()| self.transition(&p.id, &p.node, "", "", true)) {
+            Ok(result) => Ok(result),
+            Err(error) => {
+                self.record_error(&p.id, &error);
+                Ok(json!({"ok":true,"id":p.id,"prepared":false,"warning":error.to_string()}))
+            }
+        }
+    }
+
     pub fn act(&mut self, op: &str, v: Value) -> Result<Value> {
         let key = v["id"].as_str().unwrap_or("");
         match op {
@@ -162,42 +224,7 @@ impl Manager {
                 return self.sessions().query(&self.store, op, &v)
             }
             "save" => {
-                let node = field(&v, "node")?;
-                ensure!(self.store.has_node(node)?, "请先添加并选择一个节点");
-                let mut p = if key.is_empty() {
-                    Profile {
-                        id: store::id(),
-                        name: String::new(),
-                        node: String::new(),
-                        auto: true,
-                        env: Default::default(),
-                        ip: String::new(),
-                        country: String::new(),
-                        version: String::new(),
-                        expected_ip: None,
-                        error: String::new(),
-                        used: 0,
-                    }
-                } else {
-                    self.idle(key)?;
-                    self.store.profile(key)?
-                };
-                p.name = store::name(field(&v, "name")?)?;
-                p.node = node.into();
-                if let Some(expected) = v["expectedIp"].as_str() {
-                    p.expected_ip = if expected.trim().is_empty() {
-                        None
-                    } else {
-                        Some(expected.trim().parse().context("固定出口 IP 无效")?)
-                    };
-                }
-                p.auto = v["auto"].as_bool().context("请选择环境模式")?;
-                if !p.auto {
-                    p.env = serde_json::from_value(v["env"].clone())?;
-                    p.env.validate()?;
-                }
-                p.error.clear();
-                self.store.save(&p)?;
+                self.save_profile(&v)?;
             }
             "clone" => {
                 let mut p = self.store.profile(key)?;
@@ -273,6 +300,7 @@ impl Manager {
                     node,
                     v["decision"].as_str().unwrap_or(""),
                     v["confirmed"].as_str().unwrap_or(""),
+                    false,
                 );
                 match result {
                     Ok(value) => return Ok(value),
@@ -304,6 +332,7 @@ impl Manager {
         node: &str,
         decision: &str,
         confirmed: &str,
+        prepare_only: bool,
     ) -> Result<Value> {
         let started = Instant::now();
         (self.phase)(key, "正在校验代理出口");
@@ -350,8 +379,11 @@ impl Manager {
             let country_changed =
                 !p.country.is_empty() && !country.is_empty() && country != p.country;
             let zone_changed = p.auto && !p.ip.is_empty() && inferred.zone != p.env.zone;
-            let changed = country_changed || zone_changed;
-            let fingerprint = if zone_changed {
+            let locale_changed = p.auto && !p.ip.is_empty() && inferred.locale != p.env.locale;
+            let changed = country_changed || zone_changed || locale_changed;
+            let fingerprint = if locale_changed {
+                format!("{country}/{}/{}", inferred.zone, inferred.locale)
+            } else if zone_changed {
                 format!("{country}/{}", inferred.zone)
             } else {
                 country.clone()
@@ -360,7 +392,7 @@ impl Manager {
             if changed && !confirmed_now {
                 self.store.event(key, "出口地区变化，等待确认");
                 return Ok(
-                    json!({"confirm":true,"previous":p.country,"previousZone":p.env.zone,"newZone":inferred.zone,"confirmed":fingerprint,"country":country,"ip":ip.to_string(),"node":node}),
+                    json!({"confirm":true,"previous":p.country,"previousZone":p.env.zone,"newZone":inferred.zone,"newLocale":inferred.locale,"confirmed":fingerprint,"country":country,"ip":ip.to_string(),"node":node}),
                 );
             }
             if (p.auto && decision != "keep") || (changed && decision == "update" && confirmed_now)
@@ -391,40 +423,65 @@ impl Manager {
             p.ip = ip.to_string();
             p.country = country;
             p.error.clear();
-            p.used = store::now();
-            // Persist the opened version before Firefox can migrate its data directory.
-            let mut guard = self.store.profile(key)?;
-            guard.version = p.version.clone();
-            self.store.save(&guard)?;
-            let needs_restart = self.live.get(key).is_some_and(|l| l.browser.env != p.env);
+            if !prepare_only {
+                p.used = store::now();
+            }
+            let dir = self.store.root.join("profiles").join(key).join("firefox");
+            let needs_restart = match self.live.get(key) {
+                Some(l) => l.browser.env != p.env || !l.language.current(&dir, &ver)?,
+                None => false,
+            };
             if needs_restart {
-                self.end(key, "地区变更，重新启动浏览器");
+                self.end(key, "地区、Firefox 版本或语言包变更，重新启动浏览器");
                 self.core.as_ref().unwrap().select(slot, node)?;
             }
-            (self.phase)(key, "正在检查浏览器出口、时区和语言");
             if let Some(l) = self.live.get_mut(key) {
+                (self.phase)(key, "正在复核浏览器出口与语言包");
                 l.gate.verify_exit(&probe, ip)?;
                 self.store.db.execute(
                     "UPDATE launches SET ip=?,country=? WHERE id=?",
                     params![p.ip, p.country, l.launch],
                 )?;
             } else {
+                (self.phase)(
+                    key,
+                    &format!("正在准备 Firefox {ver} 官方语言包 · {}", p.env.locale),
+                );
+                let language =
+                    Language::prepare(&self.store, &dir, &exe, &ver, &p.env.locale, &inbound)?;
+                (self.phase)(key, "正在核对语言包、页面与 Worker 的地区设置");
                 let gate = Gate::new(&self.store, key, self.wake.clone())?;
-                let dir = self.store.root.join("profiles").join(key).join("firefox");
+                // Pin only after the release download succeeded. Firefox may
+                // migrate this profile as soon as the process starts.
+                let mut guard = self.store.profile(key)?;
+                guard.version = p.version.clone();
+                self.store.save(&guard)?;
                 let browser = Browser::launch(
                     &exe,
                     &dir,
                     &p,
                     &gate,
                     &self.engine.with_file_name("profile-harbor-guard"),
+                    prepare_only,
                 )?;
+                gate.close();
+                language.verify(&dir)?;
+                (self.phase)(key, "正在复核代理出口");
+                gate.verify_exit(&probe, ip)?;
+                if prepare_only {
+                    drop(browser);
+                    self.store.save(&p)?;
+                    self.store.event(
+                        key,
+                        &format!(
+                            "Firefox {ver} · {} 语言与地区校验通过，配置已就绪",
+                            p.env.locale
+                        ),
+                    );
+                    return Ok(json!({"ok":true,"prepared":true,"id":key}));
+                }
                 let pid = browser.child.id();
                 self.track(pid, &dir, None)?;
-                if let Err(error) = gate.verify_exit(&probe, ip) {
-                    drop(browser);
-                    self.forget(pid);
-                    return Err(error);
-                }
                 let launch = store::id();
                 let ms = started.elapsed().as_millis() as i64;
                 self.store.db.execute("INSERT INTO launches(id,profile,started,ready_ms,verify_ms,ip,country,slot) VALUES(?,?,?,?,?,?,?,?)",params![launch,key,p.used,ms,verify_ms,p.ip,p.country,slot+1])?;
@@ -434,6 +491,7 @@ impl Manager {
                     key.into(),
                     Live {
                         browser,
+                        language,
                         gate,
                         slot,
                         launch,
@@ -458,7 +516,7 @@ impl Manager {
             self.store.event(key, "出口与浏览器环境自检通过");
             Ok(json!({"ok":true}))
         })();
-        if result.as_ref().map_or(true, |v| v["confirm"] == true) {
+        if prepare_only || result.as_ref().map_or(true, |v| v["confirm"] == true) {
             if let Some(c) = self.core.as_mut() {
                 let _ = c.reject(slot);
                 c.idle = Instant::now();
@@ -577,7 +635,7 @@ impl Manager {
                 .event("", "代理内核中断，重新验证运行中的 Profile");
             for k in keys {
                 let p = self.store.profile(&k)?;
-                if let Err(e) = self.transition(&k, &p.node, "recover", "") {
+                if let Err(e) = self.transition(&k, &p.node, "recover", "", false) {
                     (self.warn)("代理恢复复核失败，已阻断");
                     self.end(&k, "代理恢复失败");
                     self.record_error(&k, &e);

@@ -134,7 +134,18 @@ fn check_environments(rows: &[Value], expected: &[&str]) -> Result<()> {
     Ok(())
 }
 
-fn prepare_directory(dir: &Path) -> Result<()> {
+// The automatic catalog uses Firefox's language-only names (e.g. ms)
+// solely where the language's likely territory equals the exit country.
+// Manual regional tags still have to match verbatim in check_environments.
+fn check_inferred_region(rows: &[Value], country: &str) -> Result<()> {
+    ensure!(
+        rows.len() == 2 && country.len() == 2 && rows.iter().all(|row| row["region"] == country),
+        "Firefox 页面或 Worker 的语言默认地区与出口国家不一致，已阻止出网"
+    );
+    Ok(())
+}
+
+pub(crate) fn prepare_directory(dir: &Path) -> Result<()> {
     private_directory(dir.parent().context("配置目录缺失")?)?;
     private_directory(dir)?;
     let file = match fs::File::options()
@@ -193,15 +204,16 @@ fn preferences(dir: &Path, p: &Profile, socket: &Path) -> Result<()> {
     atomic(&dir.join("user.js"), js.as_bytes())
 }
 
-fn spawn(exe: &Path, dir: &Path, env: &Environment, url: &str) -> Result<Child> {
+fn spawn(exe: &Path, dir: &Path, env: &Environment, url: &str, headless: bool) -> Result<Child> {
     let mut command = Command::new(exe);
     command
         .env("TZ", &env.zone)
         .env("MOZ_DISABLE_NONLOCAL_CONNECTIONS", "1")
         .args(["-no-remote", "-profile"])
         .arg(dir);
-    #[cfg(test)]
-    command.arg("-headless");
+    if headless || cfg!(test) {
+        command.arg("-headless");
+    }
     command
         .arg(url)
         .stdin(Stdio::null())
@@ -218,12 +230,13 @@ impl Browser {
         p: &Profile,
         gate: &Gate,
         guard_exe: &Path,
+        headless: bool,
     ) -> Result<Self> {
         preferences(dir, p, &gate.path)?;
         let host = format!("{}.harbor-probe.invalid", uuid::Uuid::new_v4());
         let url = format!("http://{host}/");
         let listener = gate.local(Some(host.clone()));
-        let child = spawn(exe, dir, &p.env, &url)?;
+        let child = spawn(exe, dir, &p.env, &url, headless)?;
         let mut browser = Self {
             child,
             guard: None,
@@ -323,6 +336,9 @@ impl Browser {
                     .1;
                 let rows: Vec<Value> = serde_json::from_str(&rows)?;
                 check_environments(&rows, &expected)?;
+                if p.auto && !p.env.locale.contains('-') {
+                    check_inferred_region(&rows, &p.country)?;
+                }
                 respond(&mut conn, "200 OK", "")?;
                 return Ok(());
             }
@@ -588,6 +604,22 @@ mod tests {
     }
 
     #[test]
+    fn base_locale_must_map_to_the_exit_in_both_contexts() {
+        let row = json!({"language":"ms","languages":["ms"],"zone":"Asia/Kuala_Lumpur","expectedZone":"Asia/Kuala_Lumpur","dateLocale":"ms","numberLocale":"ms","webRTC":false,"region":"MY"});
+        let mut rows = [row.clone(), row];
+        assert!(check_environments(&rows, &["ms"]).is_ok());
+        assert!(check_inferred_region(&rows, "MY").is_ok());
+        assert!(check_inferred_region(&rows, "BN").is_err());
+        rows[1]["region"] = Value::Null;
+        assert!(check_inferred_region(&rows, "MY").is_err());
+        for row in &mut rows {
+            row["language"] = json!("ms-MY");
+            row["languages"] = json!(["ms-MY", "ms"]);
+        }
+        assert!(check_environments(&rows, &["ms-MY", "ms"]).is_err());
+    }
+
+    #[test]
     fn startup_requires_matching_page_and_worker_languages() {
         let expected = profile_languages("en-US");
         let valid = json!({"language":"en-US", "languages":["en-US","en"],
@@ -646,7 +678,7 @@ mod tests {
         preferences(&dir, &profile, &gate.path)?;
         let browser_url = format!("http://localhost:{}/", ipv4.local_addr()?.port());
         let binary = runtime::firefox(&store)?;
-        let child = spawn(&binary, &dir, &profile.env, &browser_url)?;
+        let child = spawn(&binary, &dir, &profile.env, &browser_url, true)?;
         let mut browser = Browser {
             child,
             guard: None,

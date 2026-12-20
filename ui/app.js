@@ -134,6 +134,8 @@ $("form").onsubmit = async (ev) => {
   const fn = submitAction;
   setBusy(true);
   const label = $("submit").textContent;
+  const hint = $("prepareHint");
+  const help = hint?.textContent;
   $("submit").textContent = "处理中…";
   $("dismiss").disabled = $("cancel").disabled = true;
   $("fields").inert = true;
@@ -150,6 +152,7 @@ $("form").onsubmit = async (ev) => {
   } finally {
     setBusy(false);
     if (fn === submitAction) $("submit").textContent = label;
+    if (hint?.isConnected) hint.textContent = help;
     $("dismiss").disabled = $("cancel").disabled = false;
     $("fields").inert = false;
     refreshIfIdle();
@@ -632,12 +635,13 @@ function editProfile(p) {
         "number",
         'step="any" min="-180" max="180"',
       ) +
-      '</div></fieldset><p class="hint" id="geoHint">首次使用自动环境时会下载并校验离线城市库。</p>',
-    "保存",
+      '</div></fieldset><p class="hint" id="prepareHint" role="status"></p>',
+    p ? "保存" : "创建并准备",
     async (d) => {
       const selected = d.mode === "manual" ? selectedEnvironment(d) : env;
-      await invoke("save", {
+      const result = await invoke("save", {
         id: p?.id || "",
+        ...(p ? {} : { prepare: true }),
         name: d.name,
         node: d.node,
         expectedIp: d.expectedIp.trim(),
@@ -649,18 +653,30 @@ function editProfile(p) {
           lng: Number(d.lng),
         },
       });
-      notice("Profile 已保存。");
+      if (p) {
+        notice("配置已保存，下次启动时会自动检查语言包。");
+      } else if (result.prepared === true) {
+        notice("配置已保存，Firefox 语言环境已准备好。启动时会再次校验。");
+      } else {
+        const reason = result.warning ? "\n" + result.warning : "";
+        notice("配置已保存，语言环境尚未准备好。启动时会自动重试。" + reason, true);
+      }
     },
   );
   $("mode").value = p?.auto === false ? "manual" : "auto";
   const change = () => {
     $("manual").hidden = $("mode").value === "auto";
     $("manual").disabled = $("manual").hidden;
-    $("geoHint").hidden = !$("manual").hidden;
+    const hints = [
+      p ? "下次启动时会按需安装并校验 Firefox 语言包。"
+        : "创建时通过所选节点检查出口，按需安装并校验 Firefox 语言包，不打开浏览器窗口。",
+    ];
+    if ($("manual").hidden) {
+      if (p?.auto && p.ip) hints.push("最近一次出口校验 · " + env.locale + " · " + env.zone);
+      else if (!state.geo) hints.push("首次使用时会下载并校验离线城市库。");
+    }
+    $("prepareHint").textContent = hints.join(" ");
   };
-  if (p?.auto && p.ip) {
-    $("geoHint").textContent = "最近一次出口校验 · " + env.locale + " · " + env.zone;
-  }
   const form = $("form");
   const preview = () => {
     for (const key of ["locale", "zone"]) {
@@ -797,10 +813,12 @@ function regionDialog(r, op, payload) {
     "<p>上次出口为 " +
       e(r.previous + " · " + r.previousZone) +
       "，本次为 " +
-      e(r.country + " · " + r.newZone) +
+      e([r.country, r.newLocale, r.newZone].filter(Boolean).join(" · ")) +
       "（" +
       e(r.ip) +
-      '）。确认后会再次校验。</p><label>地区环境<select name="decision"><option value="update">使用出口环境（如需更改时区会重启浏览器）</option><option value="keep">保留原环境并转为手动</option></select></label>',
+      '）。</p><label>地区环境<select name="decision"><option value="update">使用出口环境</option><option value="keep">保留原环境并转为手动</option></select></label>' +
+      '<p id="prepareHint" class="hint" role="status">确认后会再次校验。' +
+      (op === "switch" ? "语言或时区改变时会重启此配置的 Firefox。" : "") + "</p>",
     "确认并继续",
     async (d) => {
       const again = await invoke(op, {
@@ -898,7 +916,7 @@ document.addEventListener("click", async (ev) => {
       "切换代理节点",
       '<label>新的节点<select name="node">' +
         nodeOptions(p.node) +
-        '</select></label><p class="hint">切换时会关闭此 Profile 的旧连接，新的出口通过校验后恢复访问。</p>',
+        '</select></label><p id="prepareHint" class="hint" role="status">切换时会断开旧连接，按需安装 Firefox 语言包。出口、语言和时区校验通过后恢复访问。</p>',
       "切换并校验",
       async (d) => {
         const payload = { id, node: d.node };
@@ -946,7 +964,7 @@ document.addEventListener("click", async (ev) => {
     a,
     { id },
     {
-      start: "正在校验出口并启动浏览器",
+      start: "正在校验出口并准备 Firefox 语言环境",
       stop: "正在停止浏览器",
       clone: "正在复制配置",
       geo: "正在下载并校验城市库",
@@ -984,7 +1002,11 @@ document.addEventListener("toggle", (ev) => {
 (async () => {
   try {
     await window.__TAURI__.event.listen("harbor-phase", (ev) => {
-      if (busy) notice(String(ev.payload) + "…");
+      if (!busy) return;
+      const phase = String(ev.payload) + "…";
+      const hint = $("prepareHint");
+      if (hint) hint.textContent = phase;
+      else notice(phase);
     });
     await window.__TAURI__.event.listen("harbor-updated", () => {
       pendingUpdate = true;

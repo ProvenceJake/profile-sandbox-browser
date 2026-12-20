@@ -11,6 +11,8 @@
   let hidden = false, snapshots = 0, saves = 0;
   let finishRefresh, refreshes = 0;
   const reads = [];
+  const profileSaves = [], switches = [];
+  const warning = "Test <b>language pack</b> unavailable";
   Object.defineProperty(document, "hidden", { get: () => hidden });
   window.requestAnimationFrame = callback => frames.push(callback);
   const snapshot = {
@@ -33,6 +35,22 @@
           check(JSON.parse(payload.yaml).password === "fixture", "Missing submitted test value");
           saves++;
           return { ok: true };
+        }
+        if (op === "save") {
+          profileSaves.push(payload);
+          if (payload.id) return { ok: true };
+          listeners.get("harbor-phase")({ payload: "Test preparation" });
+          if (payload.name === "Rejected") throw new Error("Save rejected");
+          snapshot.profiles.push({ ...payload, id: "test-" + profileSaves.length, state: "Stopped" });
+          return profileSaves.length === 1
+            ? { ok: true, prepared: true }
+            : { ok: true, prepared: false, warning };
+        }
+        if (op === "switch") {
+          switches.push(payload);
+          if (payload.confirmed) return { ok: true };
+          return { confirm: true, previous: "GB", previousZone: "Europe/London", country: "SG",
+            newZone: "Asia/Singapore", confirmed: "SG/Asia/Singapore", ip: "192.0.2.1" };
         }
         if (op === "refresh") {
           refreshes++;
@@ -143,7 +161,60 @@
     check(!find('[data-action="refresh"]').disabled && refreshes === 1, "Mutation lock not released");
     click('[data-nav="runtime"]');
     check(!find("#content").textContent.includes("private-"), "Private echo URL displayed");
-    report("PASS incremental metrics, hidden window, lazy node table, form cleanup, slow refresh navigation and write exclusion, URL redaction");
+
+    click('[data-nav="profiles"]');
+    const notice = find("#notice");
+    click('[data-action="new"]');
+    form.elements.name.value = "Automatic";
+    form.elements.node.value = "n2";
+    click("#submit");
+    check(find("#prepareHint").textContent.includes("Test preparation"), "Preparation progress hidden");
+    await nextTask();
+    const auto = profileSaves[0];
+    check(auto.auto && auto.prepare === true && auto.node === "n2" && !auto.id,
+      "New profile did not request preparation on the selected node");
+    check(!find("#dialog").open && !notice.classList.contains("bad") && notice.textContent.includes("已准备好"),
+      "Successful preparation not reported");
+
+    click('[data-action="new"]');
+    form.elements.name.value = "Manual";
+    form.elements.mode.value = "manual";
+    form.elements.mode.dispatchEvent(new Event("change"));
+    form.elements.localeChoice.value = "en-US";
+    form.elements.zoneChoice.value = "Asia/Singapore";
+    click("#submit");
+    await nextTask();
+    const manual = profileSaves[1];
+    check(!manual.auto && manual.prepare === true && manual.env.locale === "en-US" && manual.env.zone === "Asia/Singapore",
+      "Preparation changed manual environment");
+    check(!find("#dialog").open && notice.classList.contains("bad") && notice.textContent.includes("已保存") &&
+      notice.textContent.includes("自动重试") && notice.textContent.includes(warning) && !notice.querySelector("b") &&
+      !notice.textContent.includes("已准备好"), "Failed preparation not distinguished from a failed save");
+    click('[data-action="edit"][data-id="test-2"]');
+    click("#submit");
+    await nextTask();
+    check(profileSaves[2].id === "test-2" && !("prepare" in profileSaves[2]), "Edit requested preparation");
+
+    click('[data-action="switch"]');
+    form.elements.node.value = "n3";
+    click("#submit");
+    await nextTask();
+    check(switches.length === 1 && find("#dialog").open && form.elements.decision,
+      "Node switch skipped region confirmation");
+    form.elements.decision.value = "keep";
+    click("#submit");
+    await nextTask();
+    check(!find("#dialog").open && switches[1].node === "n3" && switches[1].decision === "keep" &&
+      switches[1].confirmed === "SG/Asia/Singapore", "Region decision not preserved");
+    click('[data-action="new"]');
+    const originalHint = find("#prepareHint").textContent;
+    form.elements.name.value = "Rejected";
+    click("#submit");
+    await nextTask();
+    check(find("#dialog").open && !find("#submit").disabled && find("#formError").textContent.includes("Save rejected") &&
+      find("#prepareHint").textContent === originalHint, "Save rejection lost form state or left stale progress");
+    click("#cancel");
+    report("PASS incremental metrics, hidden window, lazy node table, form cleanup, slow refresh navigation and write exclusion, URL redaction, language preparation and region confirmation");
   }
   window.addEventListener("error", ev => report("FAIL " + ev.message));
   window.addEventListener("unhandledrejection", ev => report("FAIL " + ev.reason));
